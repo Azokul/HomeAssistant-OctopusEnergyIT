@@ -35,12 +35,35 @@
     },
     "step": {
       "init": {
-        "title": "Octopus Energy Italy.",
+        "title": "Octopus Energy Italy options",
+        "menu_options": {
+          "pricing": "Price and costs",
+          "credentials": "Credentials"
+        }
+      },
+      "pricing": {
+        "title": "Price and costs",
+        "description": "The current price is (PUN of the band × (1 + losses) + Octopus spread + network and system charges + excise) × (1 + VAT). Spread and F1/F2/F3 rates come from the API; the rest are the values on your bill. The PUN entities come from the \"Prezzi PUN del mese\" integration.",
+        "data": {
+          "pun_band_entity": "Current band (F1/F2/F3)",
+          "pun_f1_entity": "PUN F1 of the month",
+          "pun_f2_entity": "PUN F2 of the month",
+          "pun_f3_entity": "PUN F3 of the month",
+          "losses_pct": "Grid losses",
+          "network_eur_kwh": "Network and system charges (variable)",
+          "excise_eur_kwh": "Excise",
+          "vat_pct": "VAT",
+          "import_statistics": "Import daily consumption and cost into statistics",
+          "self_consumption_entity": "Solar self-consumption energy (optional, for the money saved)"
+        }
+      },
+      "credentials": {
+        "title": "Credentials",
+        "description": "Update the credentials used by the integration.",
         "data": {
           "email": "Email",
           "password": "Password"
-        },
-        "description": "Update the credentials used by the integration."
+        }
       }
     }
   },
@@ -196,6 +219,15 @@
       },
       "ev_planned_dispatches": {
         "name": "Planned EV dispatches"
+      },
+      "electricity_current_price": {
+        "name": "Current electricity price"
+      },
+      "electricity_month_cost": {
+        "name": "Electricity spent this month"
+      },
+      "electricity_month_forecast": {
+        "name": "Electricity month-end forecast"
       }
     },
     "binary_sensor": {

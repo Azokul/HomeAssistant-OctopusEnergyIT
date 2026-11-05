@@ -22,7 +22,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import as_utc, utcnow
 from homeassistant.util.dt import parse_datetime as _parse_dt
 
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_state_change_event
+
 from .const import DOMAIN
+from .pricing import PriceOptions, all_in_price, energy_component, product_rates, to_float
 from .entity import (
     OctopusCoordinatorEntity,
     OctopusPublicProductsEntity,
@@ -190,6 +194,8 @@ def _build_sensors_for_account(
     include_public_products: bool = False,
     public_device_id: str | None = None,
     public_products_coordinator=None,
+    price_options: PriceOptions | None = None,
+    entry_id: str | None = None,
 ):
     """Create sensor instances for the provided account data."""
     sensors = []
@@ -203,15 +209,26 @@ def _build_sensors_for_account(
                 len(products),
             )
             sensors.append(OctopusElectricityPriceSensor(account_number, coordinator))
+            if price_options is not None:
+                sensors.append(
+                    OctopusElectricityCurrentPriceSensor(
+                        account_number, coordinator, price_options
+                    )
+                )
+            if entry_id and price_options is not None and price_options.import_statistics:
+                sensors.append(OctopusMonthCostSensor(account_number, coordinator, entry_id))
+                sensors.append(OctopusMonthForecastSensor(account_number, coordinator, entry_id))
             current_product = account_data.get(
                 "current_electricity_product"
             ) or _select_current_product(products)
             pricing = (current_product or {}).get("pricing") or {}
-            if pricing.get("f2") is not None:
+            # Single-rate products report the same value for F2 and F3: those
+            # sensors would only repeat the base price
+            if pricing.get("f2") is not None and pricing.get("f2") != pricing.get("base"):
                 sensors.append(
                     OctopusElectricityPriceF2Sensor(account_number, coordinator)
                 )
-            if pricing.get("f3") is not None:
+            if pricing.get("f3") is not None and pricing.get("f3") != pricing.get("base"):
                 sensors.append(
                     OctopusElectricityPriceF3Sensor(account_number, coordinator)
                 )
@@ -407,6 +424,8 @@ async def async_setup_entry(
                     include_public_products=include_public_products,
                     public_device_id=public_device_id,
                     public_products_coordinator=public_products_coordinator,
+                    price_options=PriceOptions.from_entry(entry),
+                    entry_id=entry.entry_id,
                 )
             )
             continue
@@ -499,6 +518,141 @@ class OctopusElectricityPriceF3Sensor(OctopusElectricityPriceSensor):
     @property
     def native_value(self) -> float | None:
         return self._to_float(self._pricing().get("f3"))
+
+
+class OctopusElectricityCurrentPriceSensor(OctopusCoordinatorEntity, SensorEntity):
+    """All-in €/kWh right now: the price entity for the Energy dashboard.
+
+    Variable products: (PUN of the current band x (1 + losses) + spread from
+    the API + charges + excise) x (1 + VAT). Fixed products: the band rate
+    instead of PUN + spread. The band and the PUN come from the PUN sensor
+    integration (entities set in the options), so the price follows the band
+    changes without waiting for the next Octopus poll.
+    """
+
+    _attr_translation_key = "electricity_current_price"
+    _attr_native_unit_of_measurement = "€/kWh"
+    # Long-term statistics (hourly mean) for price history charts
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:cash-clock"
+    _attr_suggested_display_precision = 4
+
+    def __init__(self, account_number, coordinator, options: PriceOptions) -> None:
+        super().__init__(account_number, coordinator)
+        self._options = options
+        self._attr_unique_id = f"octopus_{account_number}_electricity_current_price"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        watched = [self._options.band_entity, *self._options.pun_entities.values()]
+
+        @callback
+        def _changed(_event) -> None:
+            self.async_write_ha_state()
+
+        self.async_on_remove(
+            async_track_state_change_event(self.hass, watched, _changed)
+        )
+
+    def _parts(self) -> dict:
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        rates = product_rates(account_data.get("current_electricity_product"))
+        if not rates:
+            return {}
+        band_state = self.hass.states.get(self._options.band_entity) if self.hass else None
+        band = band_state.state if band_state else None
+        if band not in ("F1", "F2", "F3"):
+            # No band sensor: only a single-rate fixed product can be priced
+            if rates.get("variable") or len({rates["F1"], rates["F2"], rates["F3"]}) > 1:
+                return {}
+            band = "F1"
+        pun = None
+        if rates.get("variable"):
+            pun_state = self.hass.states.get(self._options.pun_entities[band])
+            pun = to_float(pun_state.state) if pun_state else None
+        energy = energy_component(rates, band, pun, self._options.losses_pct)
+        return {
+            "band": band,
+            "product_type": "variable" if rates.get("variable") else "fixed",
+            "pun": pun,
+            "spread" if rates.get("variable") else "rate": rates[band],
+            "losses_pct": self._options.losses_pct,
+            "energy": round(energy, 6) if energy is not None else None,
+            "network_charges": self._options.network_eur_kwh,
+            "excise": self._options.excise_eur_kwh,
+            "vat_pct": self._options.vat_pct,
+            "price": all_in_price(energy, self._options),
+        }
+
+    @property
+    def native_value(self) -> float | None:
+        price = self._parts().get("price")
+        return round(price, 6) if price is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        parts = self._parts()
+        parts.pop("price", None)
+        return parts
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.native_value is not None
+
+
+class OctopusMonthCostSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Electricity spent this month, from the meter's daily data.
+
+    Energy at the all-in band price plus Octopus' fixed charge pro rata, for
+    the days the meter has reported so far (see the last_day attribute).
+    Updated after each statistics import.
+    """
+
+    _attr_translation_key = "electricity_month_cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "€"
+    _attr_icon = "mdi:cash-check"
+    _attr_suggested_display_precision = 2
+    _key = "spent"
+
+    def __init__(self, account_number, coordinator, entry_id: str) -> None:
+        super().__init__(account_number, coordinator)
+        self._entry_id = entry_id
+        self._attr_unique_id = f"octopus_{account_number}_{self._attr_translation_key}"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{DOMAIN}_month_summary_{self._entry_id}",
+                self.async_write_ha_state,
+            )
+        )
+
+    def _summary(self) -> dict:
+        data = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}) if self.hass else {}
+        return (data.get("month_summary") or {}).get(self._account_number) or {}
+
+    @property
+    def native_value(self) -> float | None:
+        return self._summary().get(self._key)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {k: v for k, v in self._summary().items() if k not in ("spent", "forecast")}
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.native_value is not None
+
+
+class OctopusMonthForecastSensor(OctopusMonthCostSensor):
+    """Month-end forecast: the daily average so far over the whole month."""
+
+    _attr_translation_key = "electricity_month_forecast"
+    _attr_icon = "mdi:cash-fast"
+    _key = "forecast"
 
 
 class OctopusElectricityBalanceSensor(OctopusCoordinatorEntity, SensorEntity):
@@ -834,6 +988,8 @@ class OctopusElectricityLastReadingSensor(OctopusCoordinatorEntity, SensorEntity
 
 class OctopusElectricityLastReadingDateSensor(OctopusCoordinatorEntity, SensorEntity):
     """Sensor exposing the date of the latest electricity meter reading."""
+
+    _attr_entity_registry_enabled_default = False
 
     _attr_translation_key = "electricity_last_reading_date"
     _attr_icon = "mdi:calendar-clock"
@@ -1916,7 +2072,7 @@ class OctopusEvPlannedDispatchesSensor(OctopusCoordinatorEntity, SensorEntity):
 class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
     """Sensor representing a single public tariff."""
 
-    _attr_entity_registry_enabled_default = True
+    _attr_entity_registry_enabled_default = False
 
     def __init__(
         self,

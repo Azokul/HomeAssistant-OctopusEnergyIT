@@ -14,14 +14,23 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.components.recorder import get_instance as get_recorder
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.dt import utcnow
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from .const import DOMAIN, UPDATE_INTERVAL
+from .const import DOMAIN, STATISTICS_IMPORT_INTERVAL_HOURS, UPDATE_INTERVAL
 from .data_processor import process_api_data
 from .octopus_energy_it import OctopusEnergyIT
+from .pricing import PriceOptions
+from .statistics import (
+    async_import_solar_savings,
+    async_import_statistics,
+    async_month_summary,
+)
 from .tariff_scraper import fetch_public_tariffs
 
 _LOGGER = logging.getLogger(__name__)
@@ -261,6 +270,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
 
+    # Daily consumption and cost from Octopus as long-term statistics. The
+    # first run waits a minute so the PUN sensors have their state.
+    async def _async_import_statistics(_now=None) -> None:
+        options = PriceOptions.from_entry(entry)
+        if not options.import_statistics or not coordinator.data:
+            return
+        for account_num in account_numbers:
+            account_data = coordinator.data.get(account_num)
+            if not account_data:
+                continue
+            try:
+                await async_import_statistics(
+                    hass, api, account_num, account_data, options
+                )
+                await async_import_solar_savings(hass, account_num, account_data, options)
+                # Let the recorder write the new rows before reading them back
+                await get_recorder(hass).async_block_till_done()
+                summary = await async_month_summary(hass, account_num, account_data)
+            except Exception:  # noqa: BLE001 - never break the integration
+                _LOGGER.exception("Statistics import failed for %s", account_num)
+                continue
+            hass.data[DOMAIN][entry.entry_id].setdefault("month_summary", {})[
+                account_num
+            ] = summary
+            async_dispatcher_send(hass, f"{DOMAIN}_month_summary_{entry.entry_id}")
+
+    entry.async_on_unload(
+        async_call_later(hass, 60, _async_import_statistics)
+    )
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            _async_import_statistics,
+            timedelta(hours=STATISTICS_IMPORT_INTERVAL_HOURS),
+        )
+    )
+
     # Register services
     async def handle_set_device_preferences(call: ServiceCall):
         """Handle the set_device_preferences service call."""
@@ -385,8 +431,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_options(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
-    """Handle options update."""
-    hass.config_entries.async_update_entry(
-        config_entry, data={**config_entry.data, **config_entry.options}
-    )
+    """Reload so sensors and the statistics import pick up the new options.
+
+    Credentials are written to entry.data by the options flow itself; the price
+    settings stay in entry.options.
+    """
     await hass.config_entries.async_reload(config_entry.entry_id)

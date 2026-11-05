@@ -323,6 +323,53 @@ query ElectricityMeasurements(
 """
 
 
+# Daily grid consumption with the F1/F2/F3 split (labels in metaData.statistics)
+PROPERTY_ELECTRICITY_DAILY_QUERY = """
+query ElectricityDaily(
+  $propertyId: ID!
+  $pod: String!
+  $startOn: Date
+  $endOn: Date
+  $first: Int
+) {
+  property(id: $propertyId) {
+    measurements(
+      startOn: $startOn
+      endOn: $endOn
+      first: $first
+      utilityFilters: [
+        {
+          electricityFilters: {
+            marketSupplyPointId: $pod
+            readingFrequencyType: DAY_INTERVAL
+            readingDirection: CONSUMPTION
+          }
+        }
+      ]
+    ) {
+      edges {
+        node {
+          value
+          unit
+          source
+          ... on IntervalMeasurementType {
+            startAt
+            endAt
+          }
+          metaData {
+            statistics {
+              label
+              value
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 # Query to get vehicle device details with preference settings
 VEHICLE_DETAILS_QUERY = """
 query Vehicle($accountNumber: String = "") {
@@ -1605,6 +1652,64 @@ class OctopusEnergyIT:
             )
 
         return measurements
+
+    async def fetch_daily_consumption_by_band(
+        self,
+        property_id: str,
+        pod: str,
+        start_on: str,
+        end_on: str,
+    ) -> list[dict]:
+        """Fetch daily grid consumption split by ARERA band (F1/F2/F3).
+
+        Returns one dict per day, sorted and de-duplicated:
+        {"start": datetime, "end": datetime, "total": kWh, "bands": {"F1": kWh, ...}}.
+        The API returns the same day more than once at times; the last copy wins.
+        """
+        # One page of 500 days covers more than the backfill window
+        response = await self._execute_graphql(
+            PROPERTY_ELECTRICITY_DAILY_QUERY,
+            variables={
+                "propertyId": property_id,
+                "pod": pod,
+                "startOn": start_on,
+                "endOn": end_on,
+                "first": 500,
+            },
+        )
+        if not isinstance(response, dict) or response.get("errors"):
+            _LOGGER.warning(
+                "Daily consumption request failed: %s",
+                response.get("errors") if isinstance(response, dict) else response,
+            )
+            return []
+        edges = (
+            ((response.get("data") or {}).get("property") or {})
+            .get("measurements", {})
+            .get("edges")
+        ) or []
+        days: dict[str, dict] = {}
+        for edge in edges:
+            node = (edge or {}).get("node") or {}
+            start = node.get("startAt")
+            end = node.get("endAt")
+            total = self.to_float_or_none(node.get("value"))
+            if not start or not end or total is None:
+                continue
+            bands = {}
+            for stat in ((node.get("metaData") or {}).get("statistics")) or []:
+                label = (stat or {}).get("label")
+                value = self.to_float_or_none((stat or {}).get("value"))
+                if label in ("F1", "F2", "F3") and value is not None:
+                    bands[label] = value
+            days[start] = {
+                "start": datetime.fromisoformat(start),
+                "end": datetime.fromisoformat(end),
+                "total": total,
+                "bands": bands,
+                "source": node.get("source"),
+            }
+        return [days[key] for key in sorted(days, key=lambda k: days[k]["start"])]
 
     @staticmethod
     def format_time_to_hh_mm(time_str: str) -> str:

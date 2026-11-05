@@ -1,5 +1,13 @@
 # Integrazione Octopus Energy Italy per Home Assistant
 
+> **Fork di [samuelebistoletti/HomeAssistant-OctopusEnergyIT](https://github.com/samuelebistoletti/HomeAssistant-OctopusEnergyIT)** con queste aggiunte (versione 1.3.0):
+>
+> - **Prezzo attuale tutto incluso** (`electricity_current_price`): per le tariffe variabili (Octopus Flex) `(PUN della fascia × (1 + perdite) + spread + oneri di rete + accise) × (1 + IVA)`, con lo spread letto dal contratto; per le fisse il prezzo della fascia. Fascia e PUN arrivano dall'integrazione "Prezzi PUN del mese"; perdite, oneri, accise e IVA si impostano in *Configura → Prezzo e costi*. È l'entità da usare come prezzo nel pannello Energia.
+> - **Statistiche dal contatore**: consumo giornaliero per fascia F1/F2/F3 e costo calcolato, importati come statistiche a lungo termine (anche lo storico), più la **scomposizione del costo** (energia, spread, oneri di rete, accise, IVA).
+> - **Speso nel mese e stima di fine mese** (energia + quota fissa Octopus).
+> - **Risparmio dal solare**: con un sensore di energia autoconsumata, ogni ora viene valorizzata al prezzo della sua fascia ARERA (festività incluse).
+> - **Meno entità**: tariffe pubbliche e doppioni F2/F3 spenti o non creati quando non servono.
+
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 ![installation_badge](https://img.shields.io/badge/dynamic/json?color=41BDF5&logo=home-assistant&label=utenti&suffix=%20installs&cacheSeconds=15600&url=https://analytics.home-assistant.io/custom_integrations.json&query=%24.octopus_energy_it.total)
 

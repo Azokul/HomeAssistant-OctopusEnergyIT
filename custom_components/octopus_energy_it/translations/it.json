@@ -36,11 +36,34 @@
     "step": {
       "init": {
         "title": "Opzioni Octopus Energy Italy",
+        "menu_options": {
+          "pricing": "Prezzo e costi",
+          "credentials": "Credenziali"
+        }
+      },
+      "pricing": {
+        "title": "Prezzo e costi",
+        "description": "Il prezzo attuale è (PUN della fascia × (1 + perdite) + spread Octopus + oneri di rete e di sistema + accise) × (1 + IVA). Spread e prezzi F1/F2/F3 arrivano dall'API; gli altri valori sono quelli della bolletta. Le entità PUN sono quelle dell'integrazione \"Prezzi PUN del mese\".",
+        "data": {
+          "pun_band_entity": "Fascia attuale (F1/F2/F3)",
+          "pun_f1_entity": "PUN F1 del mese",
+          "pun_f2_entity": "PUN F2 del mese",
+          "pun_f3_entity": "PUN F3 del mese",
+          "losses_pct": "Perdite di rete",
+          "network_eur_kwh": "Oneri di rete e di sistema (variabili)",
+          "excise_eur_kwh": "Accise",
+          "vat_pct": "IVA",
+          "import_statistics": "Importa consumi e costi giornalieri nelle statistiche",
+          "self_consumption_entity": "Energia solare autoconsumata (facoltativo, per il risparmio)"
+        }
+      },
+      "credentials": {
+        "title": "Credenziali",
+        "description": "Aggiorna le credenziali usate dall'integrazione.",
         "data": {
           "email": "Email",
           "password": "Password"
-        },
-        "description": "Aggiorna le credenziali usate dall'integrazione."
+        }
       }
     }
   },
@@ -196,6 +219,15 @@
       },
       "ev_planned_dispatches": {
         "name": "Ricariche pianificate"
+      },
+      "electricity_current_price": {
+        "name": "Prezzo energia attuale"
+      },
+      "electricity_month_cost": {
+        "name": "Luce: speso questo mese"
+      },
+      "electricity_month_forecast": {
+        "name": "Luce: stima fine mese"
       }
     },
     "binary_sensor": {

@@ -5,9 +5,25 @@ import logging
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import selector
 
-from .const import CONF_EMAIL, CONF_PASSWORD, DOMAIN
+from .const import (
+    CONF_EMAIL,
+    CONF_EXCISE_EUR_KWH,
+    CONF_IMPORT_STATISTICS,
+    CONF_LOSSES_PCT,
+    CONF_NETWORK_EUR_KWH,
+    CONF_PASSWORD,
+    CONF_PUN_BAND_ENTITY,
+    CONF_PUN_F1_ENTITY,
+    CONF_PUN_F2_ENTITY,
+    CONF_PUN_F3_ENTITY,
+    CONF_SELF_CONSUMPTION_ENTITY,
+    CONF_VAT_PCT,
+    DOMAIN,
+)
 from .octopus_energy_it import OctopusEnergyIT
+from .pricing import PriceOptions
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -143,7 +159,53 @@ class OctopusEnergyITOptionsFlow(config_entries.OptionsFlow):
     """Handle an options flow for Octopus Energy Italy."""
 
     async def async_step_init(self, user_input: dict | None = None):
-        """Manage the options."""
+        """Choose what to change."""
+        return self.async_show_menu(step_id="init", menu_options=["pricing", "credentials"])
+
+    async def async_step_pricing(self, user_input: dict | None = None):
+        """Price components that the API does not expose (from the bill)."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, **user_input}
+            )
+
+        current = PriceOptions.from_entry(self.config_entry)
+        sensor = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+
+        # NumberSelector refuses steps below 0.001, so prices take "any"
+        def number(step: float | str, unit: str) -> selector.NumberSelector:
+            return selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0, max=100, step=step, unit_of_measurement=unit,
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
+
+        return self.async_show_form(
+            step_id="pricing",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_PUN_BAND_ENTITY, default=current.band_entity): sensor,
+                    vol.Required(CONF_PUN_F1_ENTITY, default=current.pun_entities["F1"]): sensor,
+                    vol.Required(CONF_PUN_F2_ENTITY, default=current.pun_entities["F2"]): sensor,
+                    vol.Required(CONF_PUN_F3_ENTITY, default=current.pun_entities["F3"]): sensor,
+                    vol.Required(CONF_LOSSES_PCT, default=current.losses_pct): number(0.1, "%"),
+                    vol.Required(CONF_NETWORK_EUR_KWH, default=current.network_eur_kwh): number("any", "€/kWh"),
+                    vol.Required(CONF_EXCISE_EUR_KWH, default=current.excise_eur_kwh): number("any", "€/kWh"),
+                    vol.Required(CONF_VAT_PCT, default=current.vat_pct): number(1, "%"),
+                    vol.Required(CONF_IMPORT_STATISTICS, default=current.import_statistics): bool,
+                    vol.Optional(
+                        CONF_SELF_CONSUMPTION_ENTITY,
+                        description={"suggested_value": current.self_consumption_entity or None},
+                    ): selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="sensor", device_class="energy")
+                    ),
+                }
+            ),
+        )
+
+    async def async_step_credentials(self, user_input: dict | None = None):
+        """Update the e-mail and password."""
         errors = {}
 
         if user_input is not None:
@@ -172,8 +234,10 @@ class OctopusEnergyITOptionsFlow(config_entries.OptionsFlow):
                     title=f"Octopus Energy Italy ({email})",
                 )
 
-                # Return updated options (empty since we store in data)
-                return self.async_create_entry(title="", data={})
+                # Credentials live in data; keep the price options as they are
+                return self.async_create_entry(
+                    title="", data=dict(self.config_entry.options)
+                )
 
             if error:
                 errors["base"] = error
@@ -182,7 +246,7 @@ class OctopusEnergyITOptionsFlow(config_entries.OptionsFlow):
         current_email = self.config_entry.data.get(CONF_EMAIL, "")
 
         return self.async_show_form(
-            step_id="init",
+            step_id="credentials",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_EMAIL, default=current_email): str,
