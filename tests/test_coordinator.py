@@ -1,44 +1,33 @@
-"""Tests for helper functions in custom_components/octopus_energy_it/__init__.py.
+"""Tests for the tariff scraper and the coordinator module helpers.
 
-We test only module-level, importable pure/helper functions:
-  - _slice_html_block
-  - _extract_value
-  - _extract_decimal
-  - _monthly_to_annual
-  - _find_link
-  - _extract_placet_products
-  - _fetch_public_tariffs
-
-The nested closures process_api_data and async_update_public_products live inside
-async_setup_entry and cannot be imported directly.  Their logic is covered here via
-integration-level unit tests that construct a minimal execution environment.
+Covers the public tariff HTML scraping helpers, the public-tariffs updater
+(retry / cache logic), the dispatch windows computed by process_api_data and
+the no-tariff repair issue.
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import sys
 import types
-from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch, call
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # Bootstrap: stub out the homeassistant package tree so that the integration
 # module can be imported in a plain pytest environment (no HA installed).
 # ---------------------------------------------------------------------------
 
+
 def _make_ha_stubs():
     """Inject minimal homeassistant stub modules into sys.modules.
 
-    Also stubs third-party deps (jwt, python_graphql_client) that are imported
-    by the integration sub-module but are not required for the functions under test.
+    Also stubs third-party deps (jwt) that are imported by the integration
+    sub-module but are not required for the functions under test.
     """
-    from datetime import timezone, datetime as _datetime
+    from datetime import UTC, datetime as _datetime
 
     # ---- homeassistant package ----
     ha = types.ModuleType("homeassistant")
@@ -80,16 +69,16 @@ def _make_ha_stubs():
         if dt is None:
             return dt
         if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
 
     def _parse_datetime(s):
         if s is None:
             return None
-        return _datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return _datetime.fromisoformat(s)
 
     def _utcnow():
-        return _datetime.now(timezone.utc)
+        return _datetime.now(UTC)
 
     ha_util_dt.as_utc = _as_utc
     ha_util_dt.parse_datetime = _parse_datetime
@@ -98,9 +87,6 @@ def _make_ha_stubs():
     # ---- third-party stubs ----
     jwt_stub = types.ModuleType("jwt")
     jwt_stub.decode = MagicMock(return_value={})
-
-    graphql_stub = types.ModuleType("python_graphql_client")
-    graphql_stub.GraphqlClient = MagicMock()
 
     for name, mod in [
         ("homeassistant", ha),
@@ -114,7 +100,6 @@ def _make_ha_stubs():
         ("homeassistant.util", ha_util),
         ("homeassistant.util.dt", ha_util_dt),
         ("jwt", jwt_stub),
-        ("python_graphql_client", graphql_stub),
     ]:
         sys.modules.setdefault(name, mod)
 
@@ -125,8 +110,9 @@ def _make_ha_stubs():
 _UpdateFailed = _make_ha_stubs()
 
 # Now import the integration module (and its public helpers)
-import custom_components.octopus_energy_it.__init__ as init_mod  # noqa: E402
-import custom_components.octopus_energy_it.tariff_scraper as tariff_mod  # noqa: E402
+import custom_components.octopus_energy_it.coordinator as coord_mod
+from custom_components.octopus_energy_it.data_processor import process_api_data
+import custom_components.octopus_energy_it.tariff_scraper as tariff_mod
 
 _slice_html_block = tariff_mod._slice_html_block
 _extract_value = tariff_mod._extract_value
@@ -137,21 +123,18 @@ _extract_placet_products = tariff_mod._extract_placet_products
 _fetch_public_tariffs = tariff_mod.fetch_public_tariffs
 NEXT_DATA_MARKER = tariff_mod._NEXT_DATA_MARKER
 TARIFFS_PAGE_URL = tariff_mod.TARIFFS_PAGE_URL
-PUBLIC_PRODUCTS_RETRY_DELAY = init_mod.PUBLIC_PRODUCTS_RETRY_DELAY
+PUBLIC_PRODUCTS_RETRY_DELAY = coord_mod.PUBLIC_PRODUCTS_RETRY_DELAY
 
 
 # ---------------------------------------------------------------------------
 # HTML fixtures
 # ---------------------------------------------------------------------------
 
+
 def _make_next_data_html(products: list) -> str:
     payload = {"props": {"pageProps": {"products": products}}}
     json_str = json.dumps(payload)
-    return (
-        f'<html><body>'
-        f'{NEXT_DATA_MARKER}{json_str}</script>'
-        f'</body></html>'
-    )
+    return f"<html><body>{NEXT_DATA_MARKER}{json_str}</script></body></html>"
 
 
 # Realistic HTML block for PLACET Fissa Domestico
@@ -192,6 +175,7 @@ PLACET_VARIABILE_HTML = (
 # _slice_html_block
 # ---------------------------------------------------------------------------
 
+
 class TestSliceHtmlBlock:
     def test_returns_none_when_marker_missing(self):
         assert _slice_html_block("<html></html>", "PLACET Fissa Domestico") is None
@@ -222,6 +206,7 @@ class TestSliceHtmlBlock:
 # _extract_decimal
 # ---------------------------------------------------------------------------
 
+
 class TestExtractDecimal:
     def test_plain_integer_string(self):
         assert _extract_decimal("42") == "42"
@@ -246,6 +231,7 @@ class TestExtractDecimal:
 # ---------------------------------------------------------------------------
 # _monthly_to_annual
 # ---------------------------------------------------------------------------
+
 
 class TestMonthlyToAnnual:
     def test_basic_conversion(self):
@@ -274,10 +260,14 @@ class TestMonthlyToAnnual:
 # _find_link
 # ---------------------------------------------------------------------------
 
+
 class TestFindLink:
     def test_finds_link_with_token(self):
         html = '<a href="/docs/PLACET_FISSA_LUCE-contratto.pdf">T&C</a>'
-        assert _find_link(html, "PLACET_FISSA_LUCE") == "/docs/PLACET_FISSA_LUCE-contratto.pdf"
+        assert (
+            _find_link(html, "PLACET_FISSA_LUCE")
+            == "/docs/PLACET_FISSA_LUCE-contratto.pdf"
+        )
 
     def test_returns_none_when_not_found(self):
         assert _find_link("<a href='/other.pdf'>x</a>", "PLACET_FISSA_LUCE") is None
@@ -326,7 +316,7 @@ class TestExtractPlacetProducts:
     Implementation note: the gas-section split regex in the source is
     `r">\\s*Gas\\s*<"`, which compiles to the regex pattern `>\\s*Gas\\s*<`.
     In this pattern `\\s` means "one literal backslash then zero-or-more s
-    chars", NOT the `\s` whitespace class.  As a result, normal HTML like
+    chars", NOT the `\\s` whitespace class.  As a result, normal HTML like
     `> Gas <` does NOT trigger the gas split, and gas products are never
     extracted via this path.  The tests below document this observed behaviour.
     """
@@ -364,7 +354,8 @@ class TestExtractPlacetProducts:
             "<div><p>Commercializzazione</p><p>3,50 \u20ac/mese</p></div>\n"
             "<div><p>Materia prima:</p><p>0,12345 \u20ac/kWh</p></div>\n"
             '<a href="/documenti/PLACET_FISSA_LUCE-contratto.pdf">Luce</a>\n'
-            + sep + "\n"
+            + sep
+            + "\n"
             "<div><p>Commercializzazione</p><p>4,20 \u20ac/mese</p></div>\n"
             "<div><p>Materia prima:</p><p>0,67890 \u20ac/Smc</p></div>\n"
             '<a href="/documenti/PLACET_FISSA_GAS-contratto.pdf">Gas</a>\n'
@@ -416,14 +407,15 @@ class TestExtractPlacetProducts:
         result = _extract_placet_products(html)
         assert result["electricity"] == []
 
-    def test_gas_product_not_added_when_price_missing_in_backslash_separated_block(self):
+    def test_gas_product_not_added_when_price_missing_in_backslash_separated_block(
+        self,
+    ):
         """Even with the correct literal-backslash separator, gas is not added when price is absent."""
         sep = ">" + chr(92) + "Gas" + chr(92) + "<"
         html = (
             "PLACET Fissa Domestico\n"
             "<div><p>Commercializzazione</p><p>3,50 \u20ac/mese</p></div>\n"
-            "<div><p>Materia prima:</p><p>0,12345 \u20ac/kWh</p></div>\n"
-            + sep + "\n"
+            "<div><p>Materia prima:</p><p>0,12345 \u20ac/kWh</p></div>\n" + sep + "\n"
             # deliberately omit gas price
             "<div>gas section but no price</div>\n"
         )
@@ -456,6 +448,7 @@ class TestExtractPlacetProducts:
 # ---------------------------------------------------------------------------
 # _fetch_public_tariffs
 # ---------------------------------------------------------------------------
+
 
 def _make_mock_response(status: int, text: str | None = None, raise_error=None):
     """Return an async context-manager mock suitable for session.get(...)."""
@@ -578,10 +571,7 @@ class TestFetchPublicTariffs:
         payload = {"props": {"pageProps": {"products": api_products}}}
         json_str = json.dumps(payload)
         # Embed both __NEXT_DATA__ and a PLACET block in the same HTML
-        html = (
-            f'{NEXT_DATA_MARKER}{json_str}</script>\n'
-            + PLACET_FISSA_FULL
-        )
+        html = f"{NEXT_DATA_MARKER}{json_str}</script>\n" + PLACET_FISSA_FULL
         session = MagicMock()
         session.get = MagicMock(return_value=_make_mock_response(200, html))
 
@@ -596,7 +586,9 @@ class TestFetchPublicTariffs:
         session = MagicMock()
         response = MagicMock()
         response.raise_for_status = MagicMock()
-        response.text = AsyncMock(side_effect=UnicodeDecodeError("utf-8", b"", 0, 1, ""))
+        response.text = AsyncMock(
+            side_effect=UnicodeDecodeError("utf-8", b"", 0, 1, "")
+        )
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=response)
         cm.__aexit__ = AsyncMock(return_value=False)
@@ -607,59 +599,16 @@ class TestFetchPublicTariffs:
 
 
 # ---------------------------------------------------------------------------
-# async_update_public_products retry / cache logic
-#
-# Because async_update_public_products is a closure defined inside
-# async_setup_entry, we cannot import it directly.  Instead we replicate its
-# logic in a standalone async function that is structurally identical, using
-# the same domain_data dict pattern.  This lets us test the behaviour
-# (retry scheduling, cache usage, UpdateFailed) without invoking HA setup.
+# Public-tariffs updater (coordinator.build_public_products_updater)
 # ---------------------------------------------------------------------------
 
-from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402 (stub)
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 async def _make_update_fn(hass, domain_data, fetch_result):
-    """
-    Replicate the async_update_public_products closure from __init__.py,
-    injecting a mock _fetch_public_tariffs result.
-
-    Returns (update_fn,) so callers can await update_fn() and inspect
-    domain_data for side-effects.
-    """
-    from homeassistant.core import callback  # noqa: F401 (stub passthrough)
-
-    def _cancel_retry():
-        unsub = domain_data.pop("public_products_retry_unsub", None)
-        if unsub is not None:
-            unsub()
-
-    def _schedule_retry():
-        _cancel_retry()
-
-        def _do_retry(_now):
-            domain_data.pop("public_products_retry_unsub", None)
-            coordinator = domain_data.get("public_products_coordinator")
-            if coordinator is not None:
-                hass.async_create_task(coordinator.async_request_refresh())
-
-        domain_data["public_products_retry_unsub"] = hass.async_call_later(
-            PUBLIC_PRODUCTS_RETRY_DELAY, _do_retry
-        )
-
-    async def async_update_public_products():
-        products = fetch_result  # pre-computed; None means failure
-        if products is None:
-            _schedule_retry()
-            cached = domain_data.get("public_products_cache")
-            if cached:
-                return cached
-            raise UpdateFailed("Public tariffs unavailable and no cached data")
-        _cancel_retry()
-        domain_data["public_products_cache"] = products
-        return products
-
-    return async_update_public_products
+    """Return the real public-tariffs updater with a canned scraper result."""
+    coord_mod.fetch_public_tariffs = AsyncMock(return_value=fetch_result)
+    return coord_mod.build_public_products_updater(hass, MagicMock(), domain_data)
 
 
 class TestAsyncUpdatePublicProducts:
@@ -800,6 +749,7 @@ class TestAsyncUpdatePublicProducts:
 # Helper: any callable matcher for assert_called_with
 # ---------------------------------------------------------------------------
 
+
 class unittest_any_callable:
     """Matches any callable argument in mock assertions."""
 
@@ -811,51 +761,26 @@ class unittest_any_callable:
 
 
 # ---------------------------------------------------------------------------
-# process_api_data dispatch logic
-#
-# process_api_data is also a closure inside async_setup_entry.  We test its
-# dispatch-window logic by replicating just that slice as a standalone helper,
-# which mirrors the exact code in __init__.py lines 828–871.
+# process_api_data dispatch windows
 # ---------------------------------------------------------------------------
 
-from datetime import UTC, datetime, timedelta  # noqa: E402
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 
-def _process_dispatches(planned_dispatches_raw, now):
-    """Replicate the dispatch extraction block from process_api_data."""
-    planned_dispatches = planned_dispatches_raw
-    if planned_dispatches is None:
-        planned_dispatches = []
-
-    current_start = None
-    current_end = None
-    next_start = None
-    next_end = None
-
-    from homeassistant.util.dt import as_utc, parse_datetime  # use stubs
-
-    for dispatch in sorted(planned_dispatches, key=lambda x: x.get("start", "")):
-        start_str = dispatch.get("start")
-        end_str = dispatch.get("end")
-        if not start_str or not end_str:
-            continue
-        start = as_utc(parse_datetime(start_str))
-        end = as_utc(parse_datetime(end_str))
-
-        if start <= now <= end:
-            current_start = start
-            current_end = end
-        elif now < start and not next_start:
-            next_start = start
-            next_end = end
-
-    return {
-        "planned_dispatches": planned_dispatches,
-        "current_start": current_start,
-        "current_end": current_end,
-        "next_start": next_start,
-        "next_end": next_end,
+async def _process_dispatches(planned_dispatches_raw, now):
+    """Run the real process_api_data on dispatches only, at a fixed *now*."""
+    api = MagicMock()
+    api.flatten_connection = lambda connection: connection or []
+    data = {
+        "account": {"ledgers": [], "properties": []},
+        "plannedDispatches": planned_dispatches_raw,
     }
+    with patch(
+        "custom_components.octopus_energy_it.data_processor.utcnow", return_value=now
+    ):
+        result = await process_api_data(data, "A-TEST", api, {})
+    return result["A-TEST"]
 
 
 class TestProcessDispatchData:
@@ -866,23 +791,23 @@ class TestProcessDispatchData:
         t = self._now() + timedelta(hours=hours_from_now)
         return t.isoformat()
 
-    def test_active_dispatch_identified(self):
+    async def test_active_dispatch_identified(self):
         dispatches = [
             {"start": self._dt(-1), "end": self._dt(+1)},  # active
             {"start": self._dt(+2), "end": self._dt(+3)},  # next
         ]
-        result = _process_dispatches(dispatches, self._now())
+        result = await _process_dispatches(dispatches, self._now())
 
         assert result["current_start"] is not None
         assert result["current_end"] is not None
         assert result["next_start"] is not None
 
-    def test_future_dispatch_becomes_next(self):
+    async def test_future_dispatch_becomes_next(self):
         dispatches = [
             {"start": self._dt(+2), "end": self._dt(+3)},
             {"start": self._dt(+5), "end": self._dt(+6)},
         ]
-        result = _process_dispatches(dispatches, self._now())
+        result = await _process_dispatches(dispatches, self._now())
 
         assert result["current_start"] is None
         assert result["next_start"] is not None
@@ -890,49 +815,49 @@ class TestProcessDispatchData:
         expected_start = datetime(2026, 3, 9, 12, 0, 0, tzinfo=UTC) + timedelta(hours=2)
         assert result["next_start"] == expected_start
 
-    def test_past_dispatch_ignored(self):
+    async def test_past_dispatch_ignored(self):
         dispatches = [
             {"start": self._dt(-5), "end": self._dt(-3)},  # past
         ]
-        result = _process_dispatches(dispatches, self._now())
+        result = await _process_dispatches(dispatches, self._now())
 
         assert result["current_start"] is None
         assert result["next_start"] is None
 
-    def test_empty_dispatches(self):
-        result = _process_dispatches([], self._now())
+    async def test_empty_dispatches(self):
+        result = await _process_dispatches([], self._now())
 
         assert result["planned_dispatches"] == []
         assert result["current_start"] is None
         assert result["next_start"] is None
 
-    def test_none_dispatches_treated_as_empty(self):
-        result = _process_dispatches(None, self._now())
+    async def test_none_dispatches_treated_as_empty(self):
+        result = await _process_dispatches(None, self._now())
 
         assert result["planned_dispatches"] == []
         assert result["current_start"] is None
         assert result["next_start"] is None
 
-    def test_dispatch_with_missing_start_or_end_skipped(self):
+    async def test_dispatch_with_missing_start_or_end_skipped(self):
         dispatches = [
-            {"start": self._dt(+1)},         # missing end
-            {"end": self._dt(+2)},            # missing start
+            {"start": self._dt(+1)},  # missing end
+            {"end": self._dt(+2)},  # missing start
             {"start": self._dt(+3), "end": self._dt(+4)},  # valid
         ]
-        result = _process_dispatches(dispatches, self._now())
+        result = await _process_dispatches(dispatches, self._now())
 
         assert result["next_start"] is not None
         # Only the valid one should be picked up
         expected = datetime(2026, 3, 9, 12, 0, 0, tzinfo=UTC) + timedelta(hours=3)
         assert result["next_start"] == expected
 
-    def test_multiple_future_dispatches_only_first_next_captured(self):
+    async def test_multiple_future_dispatches_only_first_next_captured(self):
         dispatches = [
             {"start": self._dt(+2), "end": self._dt(+3)},
             {"start": self._dt(+4), "end": self._dt(+5)},
             {"start": self._dt(+6), "end": self._dt(+7)},
         ]
-        result = _process_dispatches(dispatches, self._now())
+        result = await _process_dispatches(dispatches, self._now())
 
         assert result["current_start"] is None
         # Only the nearest future slot is captured as next
@@ -942,12 +867,12 @@ class TestProcessDispatchData:
         expected_end = datetime(2026, 3, 9, 12, 0, 0, tzinfo=UTC) + timedelta(hours=3)
         assert result["next_end"] == expected_end
 
-    def test_dispatch_raw_list_preserved(self):
+    async def test_dispatch_raw_list_preserved(self):
         dispatches = [
             {"start": self._dt(+1), "end": self._dt(+2)},
         ]
-        result = _process_dispatches(dispatches, self._now())
-        assert result["planned_dispatches"] is dispatches
+        result = await _process_dispatches(dispatches, self._now())
+        assert result["planned_dispatches"] == dispatches
 
 
 # ---------------------------------------------------------------------------
@@ -956,7 +881,6 @@ class TestProcessDispatchData:
 
 
 class TestUpdateElectricityTariffIssue:
-
     def test_no_tariff_creates_issue(self):
         from homeassistant.helpers import issue_registry as ir
 
@@ -964,7 +888,7 @@ class TestUpdateElectricityTariffIssue:
         ir.async_delete_issue.reset_mock()
         hass = MagicMock()
 
-        init_mod._update_electricity_tariff_issue(hass, "A-1234", False)
+        coord_mod.update_electricity_tariff_issue(hass, "A-1234", False)
 
         ir.async_create_issue.assert_called_once()
         ir.async_delete_issue.assert_not_called()
@@ -979,9 +903,9 @@ class TestUpdateElectricityTariffIssue:
         ir.async_delete_issue.reset_mock()
         hass = MagicMock()
 
-        init_mod._update_electricity_tariff_issue(hass, "A-1234", True)
+        coord_mod.update_electricity_tariff_issue(hass, "A-1234", True)
 
         ir.async_delete_issue.assert_called_once_with(
-            hass, init_mod.DOMAIN, "no_electricity_tariff_A-1234"
+            hass, coord_mod.DOMAIN, "no_electricity_tariff_A-1234"
         )
         ir.async_create_issue.assert_not_called()

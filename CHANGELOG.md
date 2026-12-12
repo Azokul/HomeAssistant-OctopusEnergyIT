@@ -1,5 +1,61 @@
 # Changelog
 
+## [1.4.0b1] - 2026-11-27
+
+> Beta: install it from HACS with "Show beta versions" enabled. Feedback welcome in the issues before the final 1.4.0.
+
+> Before upgrading: this release requires **Home Assistant 2025.11.0** or later, and removes the `status_connection_state` attribute of the EV charging status sensor (see "Removed").
+
+### Added
+- Charging session history as energy statistics (#36): for each EV or charger, the kWh of smart charges and of "Ricarica adesso" (boost) charges are imported as external statistics, spread over the hours each session lasted, from the day the device was linked. They match the app's *Analisi di ricarica* screen and can be shown with a *Statistics graph* card. See the README section "Statistiche per la Dashboard Energia".
+- Estimated Intelligent Octopus saving statistic: smart kWh × the current energy price × the discount, for single-rate tariffs. The discount is not in the Kraken API, so a new **Intelligent Octopus discount** number entity (default 30 %, created only for accounts with an EV or charger) sets it; a change applies to the saving booked from then on. It is an estimate: Octopus applies the discount to the energy component only and bills the lower of the device and meter kWh.
+
+### Changed
+- Minimum Home Assistant version raised to 2025.11.0 (was 2025.4.0): the energy statistics import added in 1.3.0 uses the `unit_class` statistics metadata field, which exists only from Home Assistant 2025.11.
+- Charging sessions: the latest 10 are read every 15 minutes (was only the last one), and the whole history once per device after each Home Assistant start, to fill the new statistics.
+- Migrated off Kraken API fields deprecated in November 2026: the device lifecycle status `status.current` (removal from 2027-05-17) and the ledger `balance` (removal from 2027-12-01, now read from `balanceDetails`). Without this, the main data query would start failing once Kraken removes them. Balances and boost availability are unchanged.
+
+### Removed
+- The `status_connection_state` attribute of the EV charging status sensor: it carried the deprecated device lifecycle status (`LIVE`, `ONBOARDING`…). Use `status_current_state`, which is more detailed, and update any template or automation that read it.
+
+## [1.3.0] - 2026-11-26
+
+> Upgrading from the 1.3.0b1 beta: this release also fixes the beta's `403 Forbidden` errors that lasted until Home Assistant was restarted (the shared HTTP session kept the load-balancer cookies Kraken sets, pinning the integration to one backend).
+
+### Added
+- Energy dashboard statistics with the real reading dates: electricity consumption (kWh), electricity cost (EUR, single-rate tariffs only) and gas consumption (m³) are imported as external statistics, booked on the day the energy was used instead of the day Home Assistant polled the API. See the README section "Statistiche per la Dashboard Energia". (Fixes #19, #21; based on the idea in #20, thanks @riccardorossi92)
+- Reauthentication: when Octopus rejects the stored password (for example after a password change), Home Assistant now shows a "Reauthentication required" prompt and asks only for the new password, instead of the integration silently failing to load.
+- The same Octopus login can no longer be added twice.
+- New action `octopus_energy_it.submit_gas_reading`: sends a gas meter self-reading (whole m³, optional date) to Octopus. Readings lower than the last registered one are rejected before sending, and Octopus answers such as "reading not needed" are shown as translated errors.
+- New action `octopus_energy_it.boost_charge`: starts a boost charge that can stop at a target state of charge (`target_percentage`) or at a given time (`end_time`). The boost switch keeps working as before.
+- New sensor **Last charging session** for each EV or charger: energy added (kWh), with start, end, session type (smart/boost), state of charge change and, when Kraken provides it, cost as attributes. Refreshed every 15 minutes to keep API usage low.
+- Repair issue when the link between Octopus and a smart device (car or charger) has expired and must be renewed in the Octopus app; it clears itself once reconnected.
+- Diagnostics download (Settings → Devices & services → Octopus Energy Italy → ⋮ → Download diagnostics) with credentials, tokens, account numbers, POD/PDR and addresses redacted. It includes the latest raw electricity register readings, so please attach it to bug reports about readings.
+
+### Changed
+- Faster smart-charging updates with two-speed polling: the car/charger status and the planned charges are refreshed every 30 seconds (was 1 minute), while account, balances, tariffs and contracts are refreshed every 15 minutes and meter readings every 30 minutes, as they change rarely. Planned-charge requests stay below the Kraken limit of 5 per minute (shared with the Octopus app) whatever the number of devices, and the unused completed-dispatches data is no longer requested. The diagnostics now include the per-field Kraken rate limits next to the hourly points allowance.
+- The `device_provider` attribute is removed from the EV charging status and vehicle battery sensors: Kraken deprecated the `provider` field (removal from 2027-04-15) and the integration now relies on device capabilities instead. Update any template or automation that read it.
+- The public tariffs device name is translated ("Tariffe pubbliche Octopus Energy" in Italian) instead of a fixed English name.
+- Smart-device entities follow the device capabilities reported by Kraken: the smart-control switch, the boost switch and the charge target/ready-by entities are only created when the device supports suspension, boost or preference updates (devices without capability data keep the previous behaviour).
+- The ready-by time is validated against the window of the device (for example 04:00–11:00 on some chargers) instead of a fixed 04:00–17:00, in the entities and in the `set_device_preferences` action.
+- Access tokens are renewed with the Kraken refresh token, so the password is sent to the API only for the first login or when the refresh token is rejected.
+- Setup now distinguishes a rejected login (reauthentication prompt) from a network problem (Home Assistant retries the setup automatically) instead of failing permanently in both cases.
+- The integration options dialog has been removed: it only duplicated **Reconfigure**, which remains the place to change the email or password.
+- The contract "days until expiry" sensors are now duration sensors in days (`d`) with `state_class: measurement` (previously a custom `days` unit with `state_class: total`), and the vehicle battery capacity sensor uses the `energy_storage` device class. After the update Home Assistant shows two one-time repairs for each contract sensor: "the unit has changed" (`days` → `d`) and "the mean type has changed" (`total` → `measurement`), whose only fix is deleting the old statistics. The old statistics of these sensors hold no useful history, so it is safe to delete them, which resolves both repairs.
+- Migrated off Kraken API fields that are deprecated or past their announced removal date: the vehicle battery size and model now come from `vehicleBatterySize`, `make` and `model` instead of `vehicleVariant`, and completed dispatches no longer request `startDt`, `endDt` and `deltaKwh`. Without this, the main data query could start failing for accounts with an electric vehicle as soon as Kraken removes the old fields.
+- The bundled GraphQL schema is no longer shipped inside the integration (it was never used at runtime and added 2.3 MB to every install); it now lives in `tests/fixtures/` and a test validates every query against it.
+
+### Fixed
+- The boost charge was reported as not available (`boost_available: false`) while a smart charge was in progress, although Octopus accepts a boost in that state. Availability now follows the Kraken rules: device live, not suspended and in a smart-control or boosting state. Boost refusals log the reasons returned by Kraken.
+- `boost_charge` with `end_time`: Octopus only accepts end times on the hour or half hour; the time is now rounded up to the next :00/:30 instead of being refused.
+- When Kraken rate-limits the planned dispatches (at most 5 requests a minute), the last known plan is kept instead of briefly reporting that no charge is planned.
+- With more than one Octopus login configured, the `octopus_energy_it.set_device_preferences` action only reached the devices of the last login loaded. The action is now registered once and finds the device in any loaded entry; errors (unknown device, time outside 04:00–17:00, rejected update) are reported with translated messages.
+- The integration could not be added: the config flow failed with `No module named 'python_graphql_client'` when Home Assistant was unable to install the external `python-graphql-client` package. That abandoned dependency (last released in 2021) has been removed entirely and replaced with a small in-tree GraphQL client built on `aiohttp`, which ships with Home Assistant core and therefore can never fail to install. `manifest.json` now declares no external `requirements`. (Fixes #23, #27; thanks @frabert)
+- Intermittent `Timeout while contacting DNS servers` errors and failed update cycles. The GraphQL client now keeps one HTTP session per entry (without cookies, as the API is token-based) instead of opening a new connection (with a fresh DNS lookup and TLS handshake) for every request, applies a 30-second timeout per request, and retries once after a transient network error before failing the update. (Fixes #22, #25)
+- Public tariff sensors became unavailable until a restart whenever Octopus republished a product with a new price: the product code carries a version (for example `...OCTOFIXv188`) and the sensor only looked for the code it was created with. It now follows the new version of the same product.
+- When the API refused the connection, the integration retried the login 5 times at every 30-second update (thousands of logins in a few hours). A login refused with a plain HTTP error (for example `403`) is no longer retried at once: the next attempt comes after 5 minutes. A refused refresh token is kept instead of being discarded.
+- During an outage the electricity price, the current tariff sensors and the last charging session kept showing their last value as if it were current. They now become unavailable when an update fails, like the other account sensors.
+
 ## [1.2.5] - 2026-06-26
 
 ### Changed

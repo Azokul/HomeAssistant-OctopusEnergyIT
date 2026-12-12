@@ -1,7 +1,7 @@
 """Switch platform for Octopus Energy Italy."""
 
-import logging
 from datetime import datetime, timedelta
+import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
@@ -12,7 +12,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import utcnow
 
 from .const import DOMAIN
-from .entity import OctopusCoordinatorEntity, resolve_account_numbers
+from .entity import (
+    CAPABILITY_BOOST,
+    CAPABILITY_SUSPEND,
+    OctopusCoordinatorEntity,
+    boost_flags,
+    device_supports,
+    resolve_account_numbers,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,10 +32,9 @@ async def async_setup_entry(
     """Set up the Octopus switch from config entry."""
     _LOGGER.debug("Setting up switch platform at %s", utcnow().strftime("%H:%M:%S"))
 
-    data = hass.data[DOMAIN][config_entry.entry_id]
-    api = data["api"]
-    account_number = data["account_number"]
-    coordinator = data["coordinator"]
+    api = config_entry.runtime_data.api
+    account_number = config_entry.runtime_data.account_number
+    coordinator = config_entry.runtime_data.coordinator
 
     # Check for valid data in coordinator
     if not coordinator.data:
@@ -64,9 +70,9 @@ async def async_setup_entry(
             if "id" not in device:
                 _LOGGER.warning("Device missing ID field: %s", device)
                 continue
-            switches.append(
-                OctopusSwitch(api, device, coordinator, acc_num)
-            )
+            if device_supports(device, CAPABILITY_SUSPEND) is False:
+                continue
+            switches.append(OctopusSwitch(api, device, coordinator, acc_num))
 
     # Only add entities if we have any
     if switches:
@@ -89,7 +95,7 @@ async def _setup_boost_charge_switches(
 ) -> None:
     """Set up boost charge switches for all accounts."""
     try:
-        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        coordinator = entry.runtime_data.coordinator
         switches = []
 
         for acc_num in account_numbers:
@@ -101,7 +107,13 @@ async def _setup_boost_charge_switches(
                 device_type = device.get("deviceType")
                 device_name = device.get("name", f"Device {device_id}")
 
-                if device_type in ["ELECTRIC_VEHICLES", "CHARGE_POINTS"] and device_id:
+                supports_boost = device_supports(device, CAPABILITY_BOOST)
+                if supports_boost is None:  # capabilities unknown: by type
+                    supports_boost = device_type in [
+                        "ELECTRIC_VEHICLES",
+                        "CHARGE_POINTS",
+                    ]
+                if supports_boost and device_id:
                     switches.append(
                         BoostChargeSwitch(
                             coordinator, client, device_id, device_name, acc_num
@@ -116,7 +128,7 @@ async def _setup_boost_charge_switches(
                 "No electric vehicles or charge points found for boost charge switches"
             )
 
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - boost switches are optional
         _LOGGER.error("Failed to set up boost charge switches: %s", err)
 
 
@@ -238,8 +250,8 @@ class OctopusSwitch(OctopusCoordinatorEntity, SwitchEntity):
                 self._pending_state = None
                 self._pending_until = None
                 self.async_write_ha_state()
-        except Exception as ex:
-            _LOGGER.exception("Error turning on device %s: %s", self._device_id, ex)
+        except Exception:
+            _LOGGER.exception("Error turning on device %s", self._device_id)
             # On exception: Reset pending state
             self._is_switching = False
             self._pending_state = None
@@ -279,8 +291,8 @@ class OctopusSwitch(OctopusCoordinatorEntity, SwitchEntity):
                 self._pending_state = None
                 self._pending_until = None
                 self.async_write_ha_state()
-        except Exception as ex:
-            _LOGGER.exception("Error turning off device %s: %s", self._device_id, ex)
+        except Exception:
+            _LOGGER.exception("Error turning off device %s", self._device_id)
             # On exception: Reset pending state
             self._is_switching = False
             self._pending_state = None
@@ -361,24 +373,7 @@ class BoostChargeSwitch(OctopusCoordinatorEntity, SwitchEntity):
 
     def _evaluate_boost_flags(self, device_data: dict[str, Any]) -> tuple[bool, bool]:
         """Calculate boost charge active/available flags from device data."""
-        status = device_data.get("status", {})
-        current_state = status.get("currentState", "") or ""
-        boost_active = "BOOST" in current_state.upper()
-
-        current = status.get("current", "") or ""
-        is_suspended = status.get("isSuspended", False)
-        is_live = current == "LIVE"
-        has_smart_control = "SMART_CONTROL_CAPABLE" in current_state
-        has_boost_state = "BOOST" in current_state.upper()
-        has_boost_charging = "BOOST_CHARGING" in current_state.upper()
-
-        boost_available = (
-            is_live
-            and (has_smart_control or has_boost_state or has_boost_charging)
-            and not is_suspended
-        )
-
-        return boost_active, boost_available
+        return boost_flags(device_data)
 
     @property
     def is_on(self) -> bool:
@@ -442,7 +437,9 @@ class BoostChargeSwitch(OctopusCoordinatorEntity, SwitchEntity):
         """Turn on boost charging."""
         device_data = self._get_device_data()
         if not device_data:
-            raise HomeAssistantError("Device data is unavailable for boost charge.")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="device_unavailable"
+            )
 
         self._is_switching = True
         self._pending_state = True
@@ -460,48 +457,26 @@ class BoostChargeSwitch(OctopusCoordinatorEntity, SwitchEntity):
 
     async def _async_trigger_boost_charge(self) -> None:
         """Trigger boost charging via the API client."""
-        try:
-            result = await self._api.update_boost_charge(self._device_id, "BOOST")
-            if result is None:
-                raise HomeAssistantError("Failed to trigger boost charge")
-
-            _LOGGER.info(
-                "Successfully triggered boost charge for device %s", self._device_id
-            )
-            await self.coordinator.async_request_refresh()
-
-        except HomeAssistantError:
-            self._clear_pending()
-            self.async_write_ha_state()
-            raise
-        except Exception as err:
-            _LOGGER.error(
-                "Failed to trigger boost charge for device %s: %s", self._device_id, err
-            )
-            self._clear_pending()
-            self.async_write_ha_state()
-            raise HomeAssistantError(f"Failed to trigger boost charge: {err}")
+        await self._async_update_boost("BOOST", "boost_charge_failed")
 
     async def _async_cancel_boost_charge(self) -> None:
         """Cancel boost charging via the API client."""
+        await self._async_update_boost("CANCEL", "boost_cancel_failed")
+
+    async def _async_update_boost(self, action: str, error_key: str) -> None:
+        """Send a boost *action*; on failure clear the pending state and raise."""
         try:
-            result = await self._api.update_boost_charge(self._device_id, "CANCEL")
-            if result is None:
-                raise HomeAssistantError("Failed to cancel boost charge")
+            result = await self._api.update_boost_charge(self._device_id, action)
+        except Exception:
+            _LOGGER.exception("Boost %s failed for device %s", action, self._device_id)
+            result = None
 
-            _LOGGER.info(
-                "Successfully canceled boost charge for device %s", self._device_id
-            )
-            await self.coordinator.async_request_refresh()
-
-        except HomeAssistantError:
+        if result is None:
             self._clear_pending()
             self.async_write_ha_state()
-            raise
-        except Exception as err:
-            _LOGGER.error(
-                "Failed to cancel boost charge for device %s: %s", self._device_id, err
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key=error_key
             )
-            self._clear_pending()
-            self.async_write_ha_state()
-            raise HomeAssistantError(f"Failed to cancel boost charge: {err}")
+
+        _LOGGER.info("Boost %s accepted for device %s", action, self._device_id)
+        await self.coordinator.async_request_refresh()

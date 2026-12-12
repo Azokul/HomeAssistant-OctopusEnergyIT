@@ -7,10 +7,10 @@ real HA installation.
 
 from __future__ import annotations
 
+from datetime import UTC, date as _date_type, datetime
 import os
 import sys
 import types
-from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,6 +26,7 @@ if _REPO_ROOT not in sys.path:
 # Module stubs — injected before any integration code is imported
 # ---------------------------------------------------------------------------
 
+
 def _stub(dotted_name: str) -> types.ModuleType:
     """Return (and register) a minimal stub module (idempotent)."""
     if dotted_name not in sys.modules:
@@ -38,6 +39,109 @@ def _stub(dotted_name: str) -> types.ModuleType:
                 setattr(parent, parts[1], mod)
         sys.modules[dotted_name] = mod
     return sys.modules[dotted_name]
+
+
+class AbortFlow(Exception):
+    """Stand-in for homeassistant.data_entry_flow.AbortFlow."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _install_config_flow_stub(ce) -> None:
+    """Install a minimal ConfigFlow that records results as plain dicts.
+
+    Flow steps return dicts shaped like Home Assistant's FlowResult; the
+    ``hass`` attribute is expected to provide ``config_entries`` with
+    ``async_entries(domain)`` and ``async_get_entry(entry_id)``.
+    """
+
+    class ConfigFlow:
+        def __init_subclass__(cls, domain=None, **kwargs):
+            super().__init_subclass__(**kwargs)
+            cls.DOMAIN = domain
+
+        def __init__(self) -> None:
+            self.context: dict = {}
+            self.unique_id = None
+            self.hass = None
+            self.updated: dict | None = None
+
+        async def async_set_unique_id(self, unique_id=None, **_kw):
+            self.unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self):
+            for entry in self.hass.config_entries.async_entries(self.DOMAIN):
+                if entry.unique_id == self.unique_id:
+                    raise AbortFlow("already_configured")
+
+        def _abort_if_unique_id_mismatch(self, *, reason="unique_id_mismatch"):
+            entry = self._get_entry_from_context()
+            if entry.unique_id is not None and entry.unique_id != self.unique_id:
+                raise AbortFlow(reason)
+
+        def _get_entry_from_context(self):
+            return self.hass.config_entries.async_get_entry(self.context["entry_id"])
+
+        _get_reauth_entry = _get_entry_from_context
+        _get_reconfigure_entry = _get_entry_from_context
+
+        def async_show_form(
+            self,
+            *,
+            step_id,
+            data_schema=None,
+            errors=None,
+            description_placeholders=None,
+        ):
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "errors": errors or {},
+                "description_placeholders": description_placeholders,
+            }
+
+        def async_create_entry(self, *, title, data):
+            return {"type": "create_entry", "title": title, "data": data}
+
+        def async_abort(self, *, reason):
+            return {"type": "abort", "reason": reason}
+
+        def async_update_reload_and_abort(
+            self,
+            entry,
+            *,
+            data=None,
+            title=None,
+            reason="reconfigure_successful",
+            **_kw,
+        ):
+            self.updated = {"entry": entry, "data": data, "title": title}
+            return {"type": "abort", "reason": reason}
+
+    class OptionsFlow:
+        def __init__(self) -> None:
+            self.hass = None
+            self.config_entry = None
+
+        def async_show_form(self, *, step_id, data_schema=None, errors=None, **_kw):
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+                "errors": errors or {},
+            }
+
+        def async_create_entry(self, *, title="", data):
+            return {"type": "create_entry", "title": title, "data": data}
+
+    ce.ConfigFlow = ConfigFlow
+    ce.OptionsFlow = OptionsFlow
+    ce.OptionsFlowWithReload = type("OptionsFlowWithReload", (OptionsFlow,), {})
+    ce.ConfigFlowResult = dict
+    ce.SOURCE_REAUTH = "reauth"
+    ce.SOURCE_RECONFIGURE = "reconfigure"
 
 
 def _install_stubs() -> None:
@@ -60,24 +164,39 @@ def _install_stubs() -> None:
         _oeit.__path__ = [_oeit_path]
         _oeit.__package__ = "custom_components.octopus_energy_it"
         sys.modules["custom_components.octopus_energy_it"] = _oeit
-        setattr(sys.modules["custom_components"], "octopus_energy_it", _oeit)
+        sys.modules["custom_components"].octopus_energy_it = _oeit
 
     # ---- third-party ----
     _aiohttp = _stub("aiohttp")
     if not hasattr(_aiohttp, "ClientSession"):
         _aiohttp.ClientSession = object
-        _aiohttp.ClientError = Exception
 
-        class _ClientResponseError(Exception):
+        # Mirror aiohttp's exception hierarchy so code can tell transport
+        # errors apart from other failures.
+        class _ClientError(Exception):
+            pass
+
+        class _ClientResponseError(_ClientError):
             def __init__(self, request_info=None, history=(), status=None, **kw):
                 self.status = status
                 super().__init__(f"HTTP {status}")
 
+        class _ClientConnectionError(_ClientError):
+            pass
+
+        _aiohttp.ClientError = _ClientError
         _aiohttp.ClientResponseError = _ClientResponseError
-        _aiohttp.ClientConnectionError = Exception
+        _aiohttp.ClientConnectionError = _ClientConnectionError
+
+        class _DummyCookieJar:
+            """Stand-in for aiohttp's cookie jar that stores nothing."""
+
+        _aiohttp.DummyCookieJar = _DummyCookieJar
 
         class _ClientTimeout:
-            def __init__(self, *, total=None, connect=None, sock_read=None, sock_connect=None):
+            def __init__(
+                self, *, total=None, connect=None, sock_read=None, sock_connect=None
+            ):
                 self.total = total
 
         _aiohttp.ClientTimeout = _ClientTimeout
@@ -87,10 +206,6 @@ def _install_stubs() -> None:
         _jwt.decode = MagicMock(return_value={})
         _jwt.PyJWTError = Exception
 
-    _gql = _stub("python_graphql_client")
-    if not hasattr(_gql, "GraphqlClient"):
-        _gql.GraphqlClient = object
-
     # ---- homeassistant hierarchy ----
     _stub("homeassistant")
     _stub("homeassistant.components")
@@ -98,6 +213,12 @@ def _install_stubs() -> None:
     _stub("homeassistant.util")
 
     _const = _stub("homeassistant.const")
+    if not hasattr(_const, "UnitOfTime"):
+        _const.UnitOfTime = types.SimpleNamespace(DAYS="d", HOURS="h", MINUTES="min")
+    if not hasattr(_const, "EntityCategory"):
+        _const.EntityCategory = types.SimpleNamespace(
+            CONFIG="config", DIAGNOSTIC="diagnostic"
+        )
     if not hasattr(_const, "Platform"):
         _const.Platform = types.SimpleNamespace(
             BINARY_SENSOR="binary_sensor",
@@ -113,20 +234,68 @@ def _install_stubs() -> None:
         _core.ServiceCall = type("ServiceCall", (), {})
         _core.callback = lambda f: f
 
-    _ce = _stub("homeassistant.config_entries")
-    if not hasattr(_ce, "ConfigEntry"):
-        _ce.ConfigEntry = type("ConfigEntry", (), {"data": {}})
-
     _exc = _stub("homeassistant.exceptions")
     if not hasattr(_exc, "HomeAssistantError"):
-        _exc.HomeAssistantError = Exception
-        _exc.ConfigEntryNotReady = Exception
-    # Always ensure ServiceValidationError is present (needed by __init__.py top-level import)
-    if not hasattr(_exc, "ServiceValidationError"):
-        _exc.ServiceValidationError = Exception
+        # Mirror Home Assistant's exception hierarchy.
+        class _HomeAssistantError(Exception):
+            def __init__(
+                self,
+                *args,
+                translation_domain=None,
+                translation_key=None,
+                translation_placeholders=None,
+            ):
+                super().__init__(*args)
+                self.translation_domain = translation_domain
+                self.translation_key = translation_key
+                self.translation_placeholders = translation_placeholders
+
+        _exc.HomeAssistantError = _HomeAssistantError
+        _exc.ServiceValidationError = type(
+            "ServiceValidationError", (_HomeAssistantError,), {}
+        )
+        _exc.ConfigEntryError = type("ConfigEntryError", (_HomeAssistantError,), {})
+        _exc.ConfigEntryNotReady = type(
+            "ConfigEntryNotReady", (_HomeAssistantError,), {}
+        )
+        _exc.ConfigEntryAuthFailed = type(
+            "ConfigEntryAuthFailed", (_exc.ConfigEntryError,), {}
+        )
+
+    _ce = _stub("homeassistant.config_entries")
+    if not hasattr(_ce, "ConfigEntry"):
+
+        class _ConfigEntry:
+            data: dict = {}
+
+            def __class_getitem__(cls, _item):
+                return cls
+
+        _ce.ConfigEntry = _ConfigEntry
+        _ce.ConfigEntryState = types.SimpleNamespace(
+            LOADED="loaded", NOT_LOADED="not_loaded", SETUP_RETRY="setup_retry"
+        )
+        _install_config_flow_stub(_ce)
+
+    _cv = _stub("homeassistant.helpers.config_validation")
+    if not hasattr(_cv, "string"):
+        _cv.string = str
+        _cv.date = lambda value: (
+            value if isinstance(value, _date_type) else _date_type.fromisoformat(value)
+        )
+        _cv.datetime = lambda value: (
+            value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        )
+        _cv.config_entry_only_config_schema = lambda domain: None
+    sys.modules["homeassistant.helpers"].config_validation = _cv
+
+    _typing = _stub("homeassistant.helpers.typing")
+    if not hasattr(_typing, "ConfigType"):
+        _typing.ConfigType = dict
 
     _dt = _stub("homeassistant.util.dt")
     if not hasattr(_dt, "utcnow"):
+
         def _parse_dt(s):
             if not s:
                 return None
@@ -139,23 +308,102 @@ def _install_stubs() -> None:
             if dt_obj is None:
                 return None
             if dt_obj.tzinfo is None:
-                return dt_obj.replace(tzinfo=timezone.utc)
-            return dt_obj.astimezone(timezone.utc)
+                return dt_obj.replace(tzinfo=UTC)
+            return dt_obj.astimezone(UTC)
 
-        _dt.utcnow = lambda: datetime.now(tz=timezone.utc)
+        from datetime import date as _date, time as _time
+        from zoneinfo import ZoneInfo
+
+        _local_tz = ZoneInfo("Europe/Rome")  # DEFAULT_TIME_ZONE in the tests
+
+        def _as_local(dt_obj):
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=UTC)
+            return dt_obj.astimezone(_local_tz)
+
+        def _start_of_local_day(day=None):
+            if day is None:
+                day = datetime.now(_local_tz).date()
+            elif isinstance(day, datetime):
+                day = _as_local(day).date()
+            return datetime.combine(day, _time(), tzinfo=_local_tz)
+
+        def _parse_date(value):
+            try:
+                return _date.fromisoformat(value)
+            except (TypeError, ValueError):
+                return None
+
+        _dt.utcnow = lambda: datetime.now(tz=UTC)
         _dt.parse_datetime = _parse_dt
+        _dt.parse_date = _parse_date
         _dt.as_utc = _as_utc
+        _dt.as_local = _as_local
+        _dt.start_of_local_day = _start_of_local_day
+        _dt.utc_from_timestamp = lambda ts: datetime.fromtimestamp(ts, tz=UTC)
+        _dt.DEFAULT_TIME_ZONE = _local_tz
+    sys.modules["homeassistant.util"].dt = _dt
 
     _coord = _stub("homeassistant.helpers.update_coordinator")
     if not hasattr(_coord, "CoordinatorEntity"):
+
         class _CoordinatorEntity:
             def __init__(self, coordinator):
                 self.coordinator = coordinator
+
+            @property
+            def available(self):
+                # Mirrors CoordinatorEntity: unavailable after a failed update.
+                return (
+                    getattr(self.coordinator, "last_update_success", True) is not False
+                )
+
             async def async_update(self):
                 pass
+
+        class _DataUpdateCoordinator:
+            """Minimal generic DataUpdateCoordinator."""
+
+            def __class_getitem__(cls, _item):
+                return cls
+
+            def __init__(
+                self,
+                hass=None,
+                logger=None,
+                *,
+                config_entry=None,
+                name=None,
+                update_interval=None,
+                update_method=None,
+                **_kwargs,
+            ):
+                self.hass = hass
+                self.logger = logger
+                self.config_entry = config_entry
+                self.name = name
+                self.update_interval = update_interval
+                self.update_method = update_method
+                self.data = None
+                self.last_update_success = True
+
+            async def async_refresh(self):
+                method = self.update_method or self._async_update_data
+                self.data = await method()
+
+            async_request_refresh = async_refresh
+            async_config_entry_first_refresh = async_refresh
+
+            def async_set_updated_data(self, data):
+                self.data = data
+
         _coord.CoordinatorEntity = _CoordinatorEntity
-        _coord.DataUpdateCoordinator = type("DataUpdateCoordinator", (), {})
-        _coord.UpdateFailed = Exception
+        _coord.DataUpdateCoordinator = _DataUpdateCoordinator
+        _coord.UpdateFailed = type(
+            "UpdateFailed",
+            (sys.modules["homeassistant.exceptions"].HomeAssistantError,),
+            {},
+        )
 
     _dr = _stub("homeassistant.helpers.device_registry")
     if not hasattr(_dr, "DeviceInfo"):
@@ -176,13 +424,75 @@ def _install_stubs() -> None:
     _ac = _stub("homeassistant.helpers.aiohttp_client")
     if not hasattr(_ac, "async_get_clientsession"):
         _ac.async_get_clientsession = MagicMock(return_value=None)
+    if not hasattr(_ac, "async_create_clientsession"):
+        _ac.async_create_clientsession = MagicMock(return_value=None)
+
+    _diag = _stub("homeassistant.components.diagnostics")
+    if not hasattr(_diag, "async_redact_data"):
+
+        def _redact(data, to_redact):
+            if isinstance(data, list):
+                return [_redact(item, to_redact) for item in data]
+            if not isinstance(data, dict):
+                return data
+            return {
+                key: "**REDACTED**" if key in to_redact else _redact(value, to_redact)
+                for key, value in data.items()
+            }
+
+        _diag.async_redact_data = _redact
+
+    _rec = _stub("homeassistant.components.recorder")
+    if not hasattr(_rec, "get_instance"):
+        _rec.get_instance = MagicMock()
+        _rec_models = _stub("homeassistant.components.recorder.models")
+        _rec_models.StatisticData = dict
+        _rec_models.StatisticMetaData = dict
+        _rec_models.StatisticMeanType = types.SimpleNamespace(NONE=0, ARITHMETIC=1)
+        _rec_stats = _stub("homeassistant.components.recorder.statistics")
+        _rec_stats.async_add_external_statistics = MagicMock()
+        _rec_stats.get_last_statistics = MagicMock(return_value={})
+        _rec_stats.statistics_during_period = MagicMock(return_value={})
+
+    _disp = _stub("homeassistant.helpers.dispatcher")
+    if not hasattr(_disp, "async_dispatcher_send"):
+        _disp.async_dispatcher_send = MagicMock()
+        _disp.async_dispatcher_connect = MagicMock(return_value=lambda: None)
+
+    _event = _stub("homeassistant.helpers.event")
+    if not hasattr(_event, "async_call_later"):
+        _event.async_call_later = MagicMock(return_value=lambda: None)
+        _event.async_track_time_interval = MagicMock(return_value=lambda: None)
+        _event.async_track_state_change_event = MagicMock(return_value=lambda: None)
+
+    _selector = _stub("homeassistant.helpers.selector")
+    if not hasattr(_selector, "EntitySelector"):
+
+        class _Selector:
+            def __init__(self, config=None):
+                self.config = config
+
+            def __call__(self, value):
+                return value
+
+        _selector.EntitySelector = _Selector
+        _selector.NumberSelector = _Selector
+        _selector.EntitySelectorConfig = dict
+        _selector.NumberSelectorConfig = dict
+        _selector.NumberSelectorMode = types.SimpleNamespace(BOX="box", SLIDER="slider")
 
     _sensor = _stub("homeassistant.components.sensor")
     if not hasattr(_sensor, "SensorEntity"):
         _sensor.SensorEntity = type("SensorEntity", (), {})
         _sensor.SensorDeviceClass = types.SimpleNamespace(
-            TIMESTAMP="timestamp", ENERGY="energy", MONETARY="monetary",
-            POWER="power", GAS="gas", DATA_RATE="data_rate",
+            TIMESTAMP="timestamp",
+            ENERGY="energy",
+            MONETARY="monetary",
+            POWER="power",
+            GAS="gas",
+            DATA_RATE="data_rate",
+            DURATION="duration",
+            ENERGY_STORAGE="energy_storage",
         )
         _sensor.SensorStateClass = types.SimpleNamespace(
             MEASUREMENT="measurement",
@@ -285,8 +595,14 @@ def sample_account_data():
         "account": {
             "id": "acc-001",
             "ledgers": [
-                {"balance": 4250, "ledgerType": "ELECTRICITY_LEDGER"},
-                {"balance": 900, "ledgerType": "GAS_LEDGER"},
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 4250},
+                    "ledgerType": "ELECTRICITY_LEDGER",
+                },
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 900},
+                    "ledgerType": "GAS_LEDGER",
+                },
             ],
             "properties": [
                 {
@@ -468,7 +784,6 @@ def sample_account_data():
                 "integrationDeviceId": "ext-device-001",
                 "provider": "TEST_PROVIDER",
                 "status": {
-                    "current": "SMART_CONTROL_CAPABLE",
                     "currentState": "SMART_CONTROL_CAPABLE",
                     "isSuspended": False,
                 },

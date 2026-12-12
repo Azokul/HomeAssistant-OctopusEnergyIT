@@ -5,8 +5,15 @@ DOMAIN = "octopus_energy_it"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"  # nosec B105 — config key name, not a hardcoded credential
 
-# Debug interval settings
-UPDATE_INTERVAL = 1  # Update interval in minutes
+# Intelligent Octopus discount on the energy price of smart charges, in %.
+# Kept in the entry options and set with a number entity; the API does not
+# expose it (30 % in the July 2026 rules).
+CONF_SMART_CHARGING_DISCOUNT = "smart_charging_discount"
+DEFAULT_SMART_CHARGING_DISCOUNT = 30
+
+# Fast polling cycle (devices and planned dispatches); the account, tariffs
+# and readings are refreshed less often, see octopus_energy_it.py.
+UPDATE_INTERVAL = 30  # seconds
 
 # Price options (options flow, "Prezzo e costi"). The current price is
 # (PUN of the current band x (1 + losses) + Octopus spread + network/system
@@ -39,6 +46,8 @@ DEFAULT_VAT_PCT = 10.0
 # Daily consumption by band (F1/F2/F3) is imported as long-term statistics
 STATISTICS_IMPORT_INTERVAL_HOURS = 3
 STATISTICS_BACKFILL_DAYS = 400
+# Dispatcher signal (format with the entry_id) after a new month summary
+SIGNAL_MONTH_SUMMARY = DOMAIN + "_month_summary_{}"
 
 # Token management
 TOKEN_REFRESH_MARGIN = (

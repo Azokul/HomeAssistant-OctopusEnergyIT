@@ -2,14 +2,114 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
+import logging
 from typing import Any
 
-from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util.dt import as_utc, parse_datetime, utcnow
 
 _LOGGER = logging.getLogger(__name__)
+
+
+# How many recent POINT_IN_TIME readings to fetch: enough to find two readings
+# of the same register when the API returns several registers per day.
+ELECTRICITY_READINGS_WINDOW = 10
+# Gas readings are sparse (often monthly); a few are enough to bridge gaps.
+GAS_READINGS_WINDOW = 5
+
+
+def _read_at(measurement: dict[str, Any]) -> datetime | None:
+    timestamp = measurement.get("readAt")
+    return as_utc(parse_datetime(timestamp)) if timestamp else None
+
+
+def electricity_register_series(
+    measurements: list[dict[str, Any]] | None, pod: str
+) -> list[dict[str, Any]]:
+    """Return the readings of the most recent register on *pod*, oldest first."""
+    usable = [
+        m
+        for m in measurements or []
+        if m.get("value") is not None
+        and _read_at(m) is not None
+        and m.get("supplyPointId") in (None, pod)
+    ]
+    if not usable:
+        return []
+    usable.sort(key=lambda m: _read_at(m) or datetime.min.replace(tzinfo=UTC))
+    register = usable[-1].get("registerId")
+    return [m for m in usable if m.get("registerId") == register]
+
+
+def build_electricity_reading(
+    measurements: list[dict[str, Any]] | None, pod: str, account_number: str
+) -> dict[str, Any] | None:
+    """Return the latest cumulative reading and its delta from the previous one.
+
+    The delta is only computed between two readings of the same register on
+    the same supply point (POD). Subtracting readings of different registers
+    (for example per time band) or of another supply point produced large
+    negative "consumption" values (issue #26).
+    """
+    series = electricity_register_series(measurements, pod)
+    if not series:
+        return None
+    latest = series[-1]
+    older = [m for m in series[:-1] if _read_at(m) < _read_at(latest)]
+    previous = older[-1] if older else None
+
+    entry: dict[str, Any] = {
+        "value": None,
+        "start": previous.get("readAt") if previous else None,
+        "end": latest.get("readAt"),
+        "unit": latest.get("unit") or "kWh",
+        "source": latest.get("source"),
+        "register_id": latest.get("registerId"),
+        "reading_quality": latest.get("readingQuality"),
+        "start_register_value": previous.get("value") if previous else None,
+        "end_register_value": latest.get("value"),
+    }
+    if previous is not None:
+        delta = latest["value"] - previous["value"]
+        if delta < 0:
+            _LOGGER.warning(
+                "Negative electricity delta (%.2f kWh) for account %s on register "
+                "%s: start=%.2f end=%.2f; discarded",
+                delta,
+                account_number,
+                latest.get("registerId"),
+                previous["value"],
+                latest["value"],
+            )
+        else:
+            entry["value"] = delta
+    return entry
+
+
+def device_battery_size_kwh(device: dict[str, Any]) -> float | None:
+    """Return a SmartFlex vehicle's battery capacity in kWh, if known.
+
+    Reads ``vehicleBatterySize`` (current API) and falls back to the
+    deprecated ``vehicleVariant.batterySize`` shape.
+    """
+    raw = device.get("vehicleBatterySize")
+    if raw is None:
+        raw = (device.get("vehicleVariant") or {}).get("batterySize")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def device_model(device: dict[str, Any]) -> str | None:
+    """Return a SmartFlex vehicle's "make model" description, if known."""
+    variant = device.get("vehicleVariant") or {}
+    make = device.get("make")
+    model = device.get("model") or variant.get("model")
+    label = " ".join(part for part in (make, model) if part)
+    return label or None
 
 
 def _select_current_product(products_list: list[dict]) -> dict | None:
@@ -43,7 +143,7 @@ def _select_current_product(products_list: list[dict]) -> dict | None:
     return valid_products[0]
 
 
-async def process_api_data(
+async def process_api_data(  # noqa: C901 - sequential extraction steps
     data: dict[str, Any],
     account_number: str,
     api: Any,
@@ -112,6 +212,8 @@ async def process_api_data(
             "current_gas_product": None,
             "gas_agreements": [],
             "electricity_last_reading": None,
+            "electricity_readings": [],
+            "gas_readings": [],
             "gas_last_reading": None,
             "available_products": available_products or {},
         }
@@ -143,8 +245,8 @@ async def process_api_data(
 
     for ledger in ledgers:
         ledger_type = ledger.get("ledgerType")
-        balance_cents = ledger.get("balance", 0)
-        balance_eur = balance_cents / 100
+        minor_units = (ledger.get("balanceDetails") or {}).get("amountAsMinorUnits")
+        balance_eur = int(minor_units or 0) / 100
         normalized_type = (ledger_type or "").upper()
 
         if normalized_type.endswith("ELECTRICITY_LEDGER"):
@@ -238,58 +340,18 @@ async def process_api_data(
     result_data[account_number]["electricity_property_id"] = electricity_property_id
 
     if electricity_property_id and electricity_pod:
-
-        def _parse_read_at(entry: dict) -> datetime | None:
-            timestamp = entry.get("readAt")
-            if not timestamp:
-                return None
-            try:
-                return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-            except ValueError:
-                return None
-
         latest_measurements = await api.fetch_electricity_measurements(
             electricity_property_id,
             electricity_pod,
-            last=2,
+            last=ELECTRICITY_READINGS_WINDOW,
         )
-        if latest_measurements:
-            sorted_latest = sorted(
-                latest_measurements,
-                key=lambda item: (
-                    _parse_read_at(item) or datetime.min.replace(tzinfo=UTC)
-                ),
-            )
-            latest = sorted_latest[-1]
-            previous = sorted_latest[-2] if len(sorted_latest) > 1 else None
-
-            latest_entry: dict[str, Any] = {
-                "value": None,
-                "start": previous.get("readAt") if previous else None,
-                "end": latest.get("readAt"),
-                "unit": latest.get("unit") or "kWh",
-                "source": latest.get("source"),
-                "start_register_value": previous.get("value") if previous else None,
-                "end_register_value": latest.get("value"),
-            }
-            if (
-                previous
-                and previous.get("value") is not None
-                and latest.get("value") is not None
-            ):
-                delta = latest["value"] - previous["value"]
-                if delta < 0:
-                    _LOGGER.warning(
-                        "Negative elec delta (%.2f kWh) for account %s: "
-                        "start=%.2f end=%.2f — discarded.",
-                        delta,
-                        account_number,
-                        previous["value"],
-                        latest["value"],
-                    )
-                else:
-                    latest_entry["value"] = delta
-
+        latest_entry = build_electricity_reading(
+            latest_measurements, electricity_pod, account_number
+        )
+        result_data[account_number]["electricity_readings"] = (
+            electricity_register_series(latest_measurements, electricity_pod)
+        )
+        if latest_entry is not None:
             result_data[account_number]["electricity_last_reading"] = latest_entry
 
     # Extract gas supply point
@@ -306,20 +368,20 @@ async def process_api_data(
     if first_gas_supply_point:
         gas_pdr = first_gas_supply_point.get("pdr")
         result_data[account_number]["gas_supply_point"] = first_gas_supply_point
-        result_data[account_number]["gas_supply_status"] = (
-            first_gas_supply_point.get("status")
+        result_data[account_number]["gas_supply_status"] = first_gas_supply_point.get(
+            "status"
         )
         result_data[account_number]["gas_enrolment_status"] = (
             first_gas_supply_point.get("enrolmentStatus")
         )
-        result_data[account_number]["gas_enrolment_start"] = (
-            first_gas_supply_point.get("enrolmentStartDate")
+        result_data[account_number]["gas_enrolment_start"] = first_gas_supply_point.get(
+            "enrolmentStartDate"
         )
-        result_data[account_number]["gas_supply_start"] = (
-            first_gas_supply_point.get("supplyStartDate")
+        result_data[account_number]["gas_supply_start"] = first_gas_supply_point.get(
+            "supplyStartDate"
         )
-        result_data[account_number]["gas_is_smart_meter"] = (
-            first_gas_supply_point.get("isSmartMeter")
+        result_data[account_number]["gas_is_smart_meter"] = first_gas_supply_point.get(
+            "isSmartMeter"
         )
         result_data[account_number]["gas_cancellation_reason"] = (
             first_gas_supply_point.get("cancellationReason")
@@ -350,10 +412,13 @@ async def process_api_data(
         latest_gas_readings = await api.fetch_gas_meter_readings(
             account_number,
             gas_pdr,
-            first=1,
+            first=GAS_READINGS_WINDOW,
         )
         if latest_gas_readings:
             result_data[account_number]["gas_last_reading"] = latest_gas_readings[0]
+            result_data[account_number]["gas_readings"] = list(
+                reversed(latest_gas_readings)
+            )
 
     # Extract property IDs
     property_ids = [prop.get("id") for prop in account_data.get("properties", [])]
@@ -367,12 +432,9 @@ async def process_api_data(
     # Extract vehicle battery size if available
     vehicle_battery_size = None
     for device in devices:
-        if device.get("vehicleVariant") and device["vehicleVariant"].get("batterySize"):
-            try:
-                vehicle_battery_size = float(device["vehicleVariant"]["batterySize"])
-                break
-            except (ValueError, TypeError):
-                pass
+        vehicle_battery_size = device_battery_size_kwh(device)
+        if vehicle_battery_size is not None:
+            break
     result_data[account_number]["vehicle_battery_size_in_kwh"] = vehicle_battery_size
 
     # Handle dispatch data
@@ -408,9 +470,7 @@ async def process_api_data(
                 next_end = end
 
         except (ValueError, TypeError) as e:
-            _LOGGER.warning(
-                "Error parsing dispatch dates: %s — %s", dispatch, str(e)
-            )
+            _LOGGER.warning("Error parsing dispatch dates: %s — %s", dispatch, str(e))
 
     result_data[account_number]["current_start"] = current_start
     result_data[account_number]["current_end"] = current_end
@@ -448,8 +508,8 @@ async def process_api_data(
             current_electricity_product.get("validTo")
         )
         pricing = current_electricity_product.get("pricing") or {}
-        result_data[account_number]["electricity_annual_standing_charge"] = (
-            pricing.get("annualStandingCharge")
+        result_data[account_number]["electricity_annual_standing_charge"] = pricing.get(
+            "annualStandingCharge"
         )
         result_data[account_number]["electricity_annual_standing_charge_units"] = (
             pricing.get("annualStandingChargeUnits")

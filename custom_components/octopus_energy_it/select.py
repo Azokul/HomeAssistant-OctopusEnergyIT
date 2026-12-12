@@ -13,9 +13,12 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .entity import (
+    CAPABILITY_PREFERENCES,
     OctopusCoordinatorEntity,
     OctopusDeviceScheduleMixin,
     device_schedule_setting,
+    device_supports,
+    device_time_window,
     first_device_schedule,
     get_account_data,
     resolve_account_numbers,
@@ -54,12 +57,11 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Configure select entities."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator = data["coordinator"]
-    api = data["api"]
+    coordinator = entry.runtime_data.coordinator
+    api = entry.runtime_data.api
 
     account_numbers = resolve_account_numbers(
-        entry, coordinator, data.get("account_number")
+        entry, coordinator, entry.runtime_data.account_number
     )
 
     entities: list[OctopusDeviceTargetTimeSelect] = []
@@ -79,6 +81,8 @@ async def async_setup_entry(
             device_id = device.get("id")
             schedule = first_device_schedule(device)
             if not device_id or not schedule:
+                continue
+            if device_supports(device, CAPABILITY_PREFERENCES) is False:
                 continue
 
             entities.append(
@@ -144,6 +148,7 @@ class OctopusDeviceTargetTimeSelect(
             self._device_id,
             int(percentage),
             option,
+            time_window=device_time_window(self._current_device()),
         )
         if not success:
             raise HomeAssistantError(

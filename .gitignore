@@ -18,17 +18,14 @@ coverage.xml
 .venv
 .env
 
-# Claude Code
-.claude
-
 # Home Assistant configuration
 config/*
 !config/configuration.yaml
 
-
-# Claudify — personal & runtime files
+# Claude Code's configuration is machine-local by decision: settings and permissions (.claude/),
+# personal notes (*.local.md) and the MCP server list (.mcp.json). What sessions share is in
+# CLAUDE.md and docs/dev/.
+.claude/
 CLAUDE.local.md
-.claude/logs/
-.claude/agent-memory/
-.claude/backups/
-.claude/hooks/__counter
+*.local.md
+.mcp.json

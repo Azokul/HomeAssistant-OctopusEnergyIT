@@ -1,14 +1,17 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Il dispositivo e gia configurato",
+      "already_configured": "Il dispositivo è già configurato",
       "reconfigure_failed": "Riconfigurazione non riuscita",
-      "reconfigure_successful": "Riconfigurazione completata"
+      "reconfigure_successful": "Riconfigurazione completata",
+      "reauth_successful": "Nuova autenticazione completata",
+      "wrong_account": "L'email appartiene a un account Octopus diverso da quello configurato. Aggiungilo come nuova integrazione."
     },
     "error": {
       "invalid_auth": "Email o password non sono valide.",
       "no_accounts": "Nessun account trovato per questo utente",
-      "unknown": "Si e verificato un errore imprevisto"
+      "unknown": "Si è verificato un errore imprevisto",
+      "cannot_connect": "Impossibile connettersi"
     },
     "step": {
       "user": {
@@ -26,21 +29,18 @@
           "email": "Email",
           "password": "Password"
         }
+      },
+      "reauth_confirm": {
+        "title": "Nuova autenticazione Octopus Energy Italy",
+        "description": "La password di {email} non è più accettata. Inserisci la password attuale.",
+        "data": {
+          "password": "Password"
+        }
       }
     }
   },
   "options": {
-    "error": {
-      "invalid_auth": "Email o password non sono valide."
-    },
     "step": {
-      "init": {
-        "title": "Opzioni Octopus Energy Italy",
-        "menu_options": {
-          "pricing": "Prezzo e costi",
-          "credentials": "Credenziali"
-        }
-      },
       "pricing": {
         "title": "Prezzo e costi",
         "description": "Il prezzo attuale è (PUN della fascia × (1 + perdite) + spread Octopus + oneri di rete e di sistema + accise) × (1 + IVA). Spread e prezzi F1/F2/F3 arrivano dall'API; gli altri valori sono quelli della bolletta. Le entità PUN sono quelle dell'integrazione \"Prezzi PUN del mese\".",
@@ -56,15 +56,12 @@
           "import_statistics": "Importa consumi e costi giornalieri nelle statistiche",
           "self_consumption_entity": "Energia solare autoconsumata (facoltativo, per il risparmio)"
         }
-      },
-      "credentials": {
-        "title": "Credenziali",
-        "description": "Aggiorna le credenziali usate dall'integrazione.",
-        "data": {
-          "email": "Email",
-          "password": "Password"
-        }
       }
+    }
+  },
+  "device": {
+    "public_tariffs": {
+      "name": "Tariffe pubbliche Octopus Energy"
     }
   },
   "exceptions": {
@@ -76,12 +73,70 @@
     },
     "ready_time_update_failed": {
       "message": "Impossibile aggiornare l'orario di fine ricarica. Controlla i log per i dettagli."
+    },
+    "invalid_auth": {
+      "message": "Le credenziali Octopus Energy Italy sono state rifiutate. Esegui di nuovo l'autenticazione dell'integrazione."
+    },
+    "cannot_connect": {
+      "message": "Impossibile connettersi all'API di Octopus Energy Italy."
+    },
+    "no_accounts": {
+      "message": "Nessun account Octopus Energy Italy trovato per queste credenziali."
+    },
+    "update_failed": {
+      "message": "Impossibile recuperare i dati per qualsiasi account Octopus Energy Italy."
+    },
+    "public_tariffs_unavailable": {
+      "message": "Le tariffe pubbliche di Octopus Energy Italy non sono disponibili e non esiste una copia in cache."
+    },
+    "device_not_found": {
+      "message": "Nessun dispositivo smart Octopus con ID {device_id} trovato in un'integrazione Octopus Energy Italy caricata."
+    },
+    "invalid_target_time": {
+      "message": "Orario {time} non valido: usa HH:MM tra le {start} e le {end}."
+    },
+    "set_preferences_failed": {
+      "message": "Octopus Energy Italy non ha accettato le nuove preferenze di ricarica. Controlla i log per i dettagli."
+    },
+    "boost_charge_failed": {
+      "message": "Octopus Energy Italy non ha avviato la ricarica boost. Controlla i log per i dettagli."
+    },
+    "boost_cancel_failed": {
+      "message": "Octopus Energy Italy non ha annullato la ricarica boost. Controlla i log per i dettagli."
+    },
+    "device_unavailable": {
+      "message": "I dati di questo dispositivo smart Octopus non sono disponibili al momento."
+    },
+    "boost_end_in_past": {
+      "message": "L'orario di fine del boost deve essere nel futuro."
+    },
+    "gas_account_ambiguous": {
+      "message": "Nessuna fornitura gas Octopus univoca: indica account_number se più account hanno il gas."
+    },
+    "gas_account_not_found": {
+      "message": "Nessuna fornitura gas trovata per quell'account Octopus."
+    },
+    "gas_reading_below_last": {
+      "message": "La lettura {reading} m³ è inferiore all'ultima registrata ({last} m³). Controlla il valore."
+    },
+    "gas_reading_invalid": {
+      "message": "Octopus ha rifiutato la lettura perché non valida."
+    },
+    "gas_reading_not_needed": {
+      "message": "Al momento Octopus non ha bisogno di una lettura."
+    },
+    "gas_reading_failed": {
+      "message": "Non è stato possibile inviare la lettura gas a Octopus. Controlla i log per i dettagli."
     }
   },
   "issues": {
     "no_electricity_tariff": {
       "title": "Nessuna tariffa elettrica attiva",
       "description": "Non è stato trovato nessun prodotto elettrico attivo per l'account {account_number}. È normale durante l'onboarding o il passaggio da un altro operatore, prima che Octopus registri una tariffa attiva: i sensori di prezzo e tariffa elettrica resteranno non disponibili fino ad allora. Questo avviso si chiude automaticamente quando viene registrata una tariffa, non è richiesta alcuna azione."
+    },
+    "device_reauthentication_required": {
+      "title": "Dispositivo smart Octopus da ricollegare",
+      "description": "Il collegamento tra Octopus e **{device}** è scaduto, quindi la ricarica intelligente non può controllarlo. Ricollega il dispositivo dall'app Octopus Energy; questa segnalazione si chiude da sola subito dopo."
     }
   },
   "entity": {
@@ -228,6 +283,9 @@
       },
       "electricity_month_forecast": {
         "name": "Luce: stima fine mese"
+      },
+      "last_charging_session": {
+        "name": "Ultima sessione di ricarica"
       }
     },
     "binary_sensor": {
@@ -246,11 +304,70 @@
     "number": {
       "ev_charge_target_number": {
         "name": "Carica da aggiungere a EV"
+      },
+      "smart_charging_discount": {
+        "name": "Sconto Intelligent Octopus"
       }
     },
     "select": {
       "ev_ready_time_select": {
         "name": "Orario fine ricarica EV"
+      }
+    }
+  },
+  "services": {
+    "set_device_preferences": {
+      "name": "Imposta preferenze dispositivo",
+      "description": "Imposta il target di carica SmartFlex e l'orario di fine ricarica di un dispositivo smart Octopus.",
+      "fields": {
+        "device_id": {
+          "name": "ID dispositivo",
+          "description": "ID Kraken del dispositivo smart (visibile negli attributi del dispositivo)."
+        },
+        "target_percentage": {
+          "name": "Livello di carica obiettivo",
+          "description": "Livello di carica obiettivo, 10–100%."
+        },
+        "target_time": {
+          "name": "Orario di fine ricarica",
+          "description": "Orario entro cui la ricarica deve terminare, entro la finestra consentita dal dispositivo (di solito 04:00–11:00 o 04:00–17:00)."
+        }
+      }
+    },
+    "boost_charge": {
+      "name": "Ricarica boost",
+      "description": "Avvia una ricarica immediata (boost) di un dispositivo smart Octopus, facoltativamente fino a un livello di carica o fino a un orario.",
+      "fields": {
+        "device_id": {
+          "name": "ID dispositivo",
+          "description": "ID Kraken del dispositivo smart (visibile negli attributi del dispositivo)."
+        },
+        "target_percentage": {
+          "name": "Livello di carica obiettivo",
+          "description": "Ferma il boost a questo livello di carica (10–100%)."
+        },
+        "end_time": {
+          "name": "Orario di fine",
+          "description": "Ferma il boost a questo orario."
+        }
+      }
+    },
+    "submit_gas_reading": {
+      "name": "Invia autolettura gas",
+      "description": "Invia a Octopus Energy Italy l'autolettura del contatore gas (metri cubi interi).",
+      "fields": {
+        "reading": {
+          "name": "Lettura contatore",
+          "description": "Valore indicato dal contatore gas in metri cubi interi (solo le cifre nere)."
+        },
+        "reading_date": {
+          "name": "Data lettura",
+          "description": "Giorno della lettura; oggi se non indicato."
+        },
+        "account_number": {
+          "name": "Numero account",
+          "description": "Serve solo se più account Octopus hanno una fornitura gas."
+        }
       }
     }
   }

@@ -9,7 +9,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import as_utc, parse_datetime, utcnow
 
-from .const import DOMAIN
 from .entity import OctopusCoordinatorEntity, resolve_account_numbers
 
 _LOGGER = logging.getLogger(__name__)
@@ -19,9 +18,8 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Set up Octopus Energy Italy binary sensors from a config entry."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator = data["coordinator"]
-    account_number = data["account_number"]
+    coordinator = entry.runtime_data.coordinator
+    account_number = entry.runtime_data.account_number
 
     account_numbers = resolve_account_numbers(entry, coordinator, account_number)
     _LOGGER.debug("Creating binary sensors for accounts: %s", account_numbers)
@@ -108,7 +106,9 @@ class OctopusIntelligentDispatchingBinarySensor(
                 if start <= now <= end:
                     return True
             except (ValueError, TypeError) as e:
-                _LOGGER.warning("Error parsing dispatch data: %s - %s", dispatch, str(e))
+                _LOGGER.warning(
+                    "Error parsing dispatch data: %s - %s", dispatch, str(e)
+                )
         return False
 
     def _update_attributes(self) -> None:

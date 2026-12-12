@@ -5,14 +5,17 @@
 ### API References
 
 - Official documentation: [Octopus Energy Italy developer portal](https://developer.oeit-kraken.energy/)
-- GraphQL endpoint: `https://api.oeit-kraken.energy/v1/graphql/` — accessed via `python-graphql-client`
+- GraphQL endpoint: `https://api.oeit-kraken.energy/v1/graphql/` — accessed via a small in-tree `aiohttp`-based client (`_GraphQLClient` in `octopus_energy_it.py`); the integration declares no external `requirements` in `manifest.json`. Each config entry gets a dedicated `aiohttp` session, created in `async_setup_entry` with `async_create_clientsession(hass, cookie_jar=aiohttp.DummyCookieJar())`: Home Assistant's shared session kept Kraken's AWS load-balancer stickiness cookies (`AWSALB`, `AWSALBTG`), which pinned the client to one backend and caused 403s until a restart. The public-tariffs coordinator still scrapes the website with the shared session. The client applies a 30 s timeout and retries once on transport errors; a plain HTTP 4xx other than 429 is not retried, and a refused login waits `LOGIN_BLOCKED_COOLDOWN` (5 minutes) before the next attempt
+- Schema: `tests/fixtures/oeit_graphql_schema.json` (refresh with `uv run --with graphql-core scripts/update-graphql-schema`). `tests/test_graphql_schema.py` validates every query and mutation against it and fails on deprecated fields, except those listed in `_ALLOWED_DEPRECATED`. Kraken hides `email`/`password` of `ObtainJSONWebTokenInput` from introspection, although the API accepts them
 
 ### Key Files
 
 | File | Role |
 |------|------|
 | `octopus_energy_it.py` | GraphQL API client — authentication, token refresh, all API calls |
-| `__init__.py` | Integration setup, `DataUpdateCoordinator`, public tariff scraper |
+| `__init__.py` | Integration setup and unload, `CONFIG_SCHEMA`, service registration in `async_setup` |
+| `coordinator.py` | `OctopusEnergyITDataUpdateCoordinator`, shared public-tariffs coordinator, `OctopusEnergyITRuntimeData` |
+| `services.py` | `set_device_preferences` service action |
 | `entity.py` | Base entity classes (`OctopusCoordinatorEntity`, `OctopusPublicProductsEntity`, `OctopusDeviceScheduleMixin`) |
 | `config_flow.py` | User credential validation and config flow |
 | `sensor.py` | Prices, balances, meter readings, dispatch info, public tariffs |
@@ -61,12 +64,16 @@ All keys use **snake_case**. Do not use camelCase variants (`plannedDispatches`,
 All platforms must use this pattern:
 
 ```python
-data = hass.data[DOMAIN][entry.entry_id]
-coordinator = data["coordinator"]
-api = data["api"]
+runtime = entry.runtime_data  # OctopusEnergyITRuntimeData
+coordinator = runtime.coordinator
+api = runtime.api
 ```
 
-Never create per-platform coordinators or separate GraphQL clients. The coordinator and API client are single shared instances stored in `hass.data[DOMAIN][entry.entry_id]`.
+Never create per-platform coordinators or separate GraphQL clients. The coordinator and API client are single shared instances stored in `entry.runtime_data`. `hass.data[DOMAIN]` only keeps what all config entries share: the public-tariffs coordinator, its cache and retry handle, and `public_owner` (the entry that owns the single public-tariffs device).
+
+Service actions are registered once in `async_setup` (`services.py`) and resolve the target device across all loaded entries, so they work with several Octopus logins.
+
+Authentication failures raise `ConfigEntryAuthFailed` (setup or coordinator), which starts the reauth flow; network failures during setup raise `ConfigEntryNotReady`.
 
 ### Token Management
 
@@ -76,6 +83,10 @@ The `TokenManager` class in `octopus_energy_it.py` handles the full token lifecy
 - Fallback to a fixed 50-minute interval if the token is not a decodable JWT
 - Tokens are stored **in memory only** — never persisted to disk or config entry
 - Never call `_get_graphql_client()` directly from platform code — always use the public API methods (e.g. `api.update_boost_charge()`) which handle automatic token refresh
+
+### Charging statistics
+
+`StatisticsImporter.async_import_charging` (`statistics.py`) books each device's finished sessions as hourly external statistics: smart kWh, boost kWh and, for single-rate tariffs, the estimated saving (smart kWh × energy price × discount). A session's energy is spread over the hours it lasted; a session counts as new when its last hour is after the stored cursor, and any share falling on an already stored hour moves to the next free one. The discount (%) is kept in the entry options (`CONF_SMART_CHARGING_DISCOUNT`, default 30) and set by a `number` entity; there is no update listener, so changing it does not reload the entry.
 
 ### Localization and Entities
 
@@ -104,7 +115,7 @@ Do not duplicate this logic in `number.py` or `select.py`.
 
 ### Public Tariffs and Retry
 
-The scraper in `__init__.py` reads `https://octopusenergy.it/le-nostre-tariffe` every hour, extracting `__NEXT_DATA__` JSON and PLACET offers from the HTML.
+The scraper in `tariff_scraper.py` (driven by the coordinator in `coordinator.py`) reads `https://octopusenergy.it/le-nostre-tariffe` every hour, extracting `__NEXT_DATA__` JSON and PLACET offers from the HTML.
 
 The retry mechanism uses `hass.async_call_later()` (a reliable one-shot timer). **Do not** modify `coordinator.update_interval` at runtime — the change has no effect on the coordinator's already-scheduled polling.
 
@@ -135,9 +146,9 @@ Accounts that fail individually are logged but do not block the fetch for other 
 Set temporarily during debugging:
 
 ```python
-LOG_API_RESPONSES = True   # logs full GraphQL responses
+LOG_API_RESPONSES = True  # logs full GraphQL responses
 LOG_TOKEN_RESPONSES = True  # logs login and token refresh operations
-DEBUG_ENABLED = True        # general debug flag
+DEBUG_ENABLED = True  # general debug flag
 ```
 
 Debug logging via `configuration.yaml`:
@@ -215,3 +226,37 @@ Tests explicitly cover:
 ## Breaking Changes
 
 When an entity `unique_id` is changed, document it in `CHANGELOG.md` with instructions for removing orphaned entities from the HA Entity Registry. Do not add migration entries for backwards compatibility — prefer an explicit breaking change with clear user instructions.
+
+---
+
+## Polling and API budget
+
+Kraken limits every account user in two ways (live values from `rateLimitInfo`, also shown in the diagnostics download):
+
+- **Points allowance per hour**: 50,000 by default, scaled with the number of supply points (200,000 measured on an account with electricity and gas).
+- **Per-field limits**, shared with the Octopus app because they apply to the same login, for example `flexPlannedDispatches` 5/min, `Property.measurements` 20/min, `completedDispatches` 300/h, `obtainKrakenToken` 3/min.
+
+The integration polls at two speeds:
+
+| Data | Refresh | Where |
+|---|---|---|
+| SmartFlex devices (status, preferences, capabilities) | every 30 s (`UPDATE_INTERVAL`) | `DEVICES_QUERY` |
+| Planned dispatches | every 30 s, max 4 requests/min in total (`DISPATCH_REQUESTS_PER_MINUTE`) | `fetch_flex_planned_dispatches(min_interval=...)` |
+| Account, balances, tariffs, contracts | every 15 min (`ACCOUNT_REFRESH`), cached otherwise | `COMPREHENSIVE_QUERY` |
+| Electricity and gas readings | cached 30 min (`READINGS_REFRESH`) | `fetch_electricity_measurements`, `fetch_gas_meter_readings` |
+| Charging sessions (last session sensor, charging statistics) | cached 15 min: the latest `CHARGING_SESSION_RECENT` (10); the first fetch per device and run reads the whole history in pages of 50 (max 10) | `fetch_charging_sessions` |
+
+If the full query fails, the last account data is reused; if planned dispatches are rate-limited, the last plan is kept.
+
+---
+
+## Kraken quirks
+
+- **Charging sessions**: `chargingSessions(before:, after:)` take a **DateTime**, not a cursor; page back with `before: <start of the oldest session>`. `cost` is `null` and `stateOfChargeChange` is unreliable (often `null`, sometimes negative) on Italian accounts, and smart sessions are split at the ready-by time.
+
+- **Boost end time**: `updateBoostCharge` refuses an `endTime` that is not on :00 or :30, so `round_up_to_half_hour` rounds it up (`octopus_energy_it.py`).
+- **Rate-limited dispatches**: past 5 `flexPlannedDispatches` requests per minute Kraken answers `KT-CT-1199`; the integration caps itself at 4/min and keeps the last plan (see "Polling and API budget").
+
+## Dev stack
+
+`scripts/dev-bootstrap` sets the core config to IT / it / Europe/Rome / EUR. Without it entity names come out in English and HA raises a country repair.

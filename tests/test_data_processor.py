@@ -8,20 +8,21 @@ Covers:
 
 from __future__ import annotations
 
-import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 # conftest._install_stubs() already ran; HA stubs are in sys.modules.
-
-from custom_components.octopus_energy_it.data_processor import (  # noqa: E402
+from custom_components.octopus_energy_it.data_processor import (
     _select_current_product,
+    build_electricity_reading,
+    device_battery_size_kwh,
+    device_model,
     process_api_data,
 )
 
-_UTC = timezone.utc
+_UTC = UTC
 
 
 def _iso(dt: datetime) -> str:
@@ -205,12 +206,16 @@ class TestProcessApiDataStructure:
 
 
 class TestProcessApiDataLedgers:
-
     @pytest.mark.asyncio
     async def test_electricity_balance_extracted(self):
         api = _make_api()
         data = _minimal_account_data(
-            ledgers=[{"balance": 4250, "ledgerType": "ELECTRICITY_LEDGER"}]
+            ledgers=[
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 4250},
+                    "ledgerType": "ELECTRICITY_LEDGER",
+                }
+            ]
         )
         result = await process_api_data(data, ACCOUNT, api, {})
         assert result[ACCOUNT]["electricity_balance"] == pytest.approx(42.50)
@@ -219,7 +224,12 @@ class TestProcessApiDataLedgers:
     async def test_gas_balance_extracted(self):
         api = _make_api()
         data = _minimal_account_data(
-            ledgers=[{"balance": 900, "ledgerType": "GAS_LEDGER"}]
+            ledgers=[
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 900},
+                    "ledgerType": "GAS_LEDGER",
+                }
+            ]
         )
         result = await process_api_data(data, ACCOUNT, api, {})
         assert result[ACCOUNT]["gas_balance"] == pytest.approx(9.00)
@@ -228,7 +238,12 @@ class TestProcessApiDataLedgers:
     async def test_heat_balance_extracted(self):
         api = _make_api()
         data = _minimal_account_data(
-            ledgers=[{"balance": 600, "ledgerType": "HEAT_LEDGER"}]
+            ledgers=[
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 600},
+                    "ledgerType": "HEAT_LEDGER",
+                }
+            ]
         )
         result = await process_api_data(data, ACCOUNT, api, {})
         assert result[ACCOUNT]["heat_balance"] == pytest.approx(6.00)
@@ -238,8 +253,14 @@ class TestProcessApiDataLedgers:
         api = _make_api()
         data = _minimal_account_data(
             ledgers=[
-                {"balance": 4250, "ledgerType": "ELECTRICITY_LEDGER"},
-                {"balance": 900, "ledgerType": "GAS_LEDGER"},
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 4250},
+                    "ledgerType": "ELECTRICITY_LEDGER",
+                },
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 900},
+                    "ledgerType": "GAS_LEDGER",
+                },
             ]
         )
         result = await process_api_data(data, ACCOUNT, api, {})
@@ -247,10 +268,32 @@ class TestProcessApiDataLedgers:
         assert result[ACCOUNT]["gas_balance"] == pytest.approx(9.00)
 
     @pytest.mark.asyncio
+    async def test_balance_minor_units_as_string_or_missing(self):
+        """BigInt amounts may arrive as strings; a missing amount counts as zero."""
+        api = _make_api()
+        data = _minimal_account_data(
+            ledgers=[
+                {
+                    "balanceDetails": {"amountAsMinorUnits": "-1234"},
+                    "ledgerType": "ELECTRICITY_LEDGER",
+                },
+                {"balanceDetails": None, "ledgerType": "GAS_LEDGER"},
+            ]
+        )
+        result = await process_api_data(data, ACCOUNT, api, {})
+        assert result[ACCOUNT]["electricity_balance"] == pytest.approx(-12.34)
+        assert result[ACCOUNT]["gas_balance"] == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
     async def test_other_ledger_goes_to_other_ledgers(self):
         api = _make_api()
         data = _minimal_account_data(
-            ledgers=[{"balance": 100, "ledgerType": "REWARDS_LEDGER"}]
+            ledgers=[
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 100},
+                    "ledgerType": "REWARDS_LEDGER",
+                }
+            ]
         )
         result = await process_api_data(data, ACCOUNT, api, {})
         assert "REWARDS_LEDGER" in result[ACCOUNT]["other_ledgers"]
@@ -271,7 +314,6 @@ class TestProcessApiDataLedgers:
 
 
 class TestProcessApiDataElectricitySupplyPoint:
-
     _SUPPLY_POINT = {
         "id": "esp-001",
         "pod": "IT001E12345678901",
@@ -326,7 +368,6 @@ class TestProcessApiDataElectricitySupplyPoint:
 
 
 class TestProcessApiDataFallbackTariff:
-
     @pytest.mark.asyncio
     async def test_no_products_leaves_products_empty(self):
         api = _make_api()
@@ -361,7 +402,6 @@ class TestProcessApiDataFallbackTariff:
 
 
 class TestProcessApiDataDispatches:
-
     _PATCH = "custom_components.octopus_energy_it.data_processor.utcnow"
 
     @pytest.mark.asyncio
@@ -411,7 +451,6 @@ class TestProcessApiDataDispatches:
 
 
 class TestProcessApiDataContractExpiry:
-
     _PATCH = "custom_components.octopus_energy_it.data_processor.utcnow"
 
     @pytest.mark.asyncio
@@ -472,7 +511,6 @@ class TestProcessApiDataContractExpiry:
 
 
 class TestProcessApiDataDevices:
-
     @pytest.mark.asyncio
     async def test_devices_populated(self):
         api = _make_api()
@@ -486,11 +524,28 @@ class TestProcessApiDataDevices:
     async def test_vehicle_battery_size_extracted(self):
         api = _make_api()
         data = _minimal_account_data()
-        data["devices"] = [
-            {"id": "dev-001", "vehicleVariant": {"batterySize": 75.0}}
-        ]
+        data["devices"] = [{"id": "dev-001", "vehicleBatterySize": "64.5"}]
+        result = await process_api_data(data, ACCOUNT, api, {})
+        assert result[ACCOUNT]["vehicle_battery_size_in_kwh"] == pytest.approx(64.5)
+
+    @pytest.mark.asyncio
+    async def test_vehicle_battery_size_legacy_variant_shape(self):
+        api = _make_api()
+        data = _minimal_account_data()
+        data["devices"] = [{"id": "dev-001", "vehicleVariant": {"batterySize": 75.0}}]
         result = await process_api_data(data, ACCOUNT, api, {})
         assert result[ACCOUNT]["vehicle_battery_size_in_kwh"] == pytest.approx(75.0)
+
+    @pytest.mark.asyncio
+    async def test_battery_size_skips_devices_without_one(self):
+        api = _make_api()
+        data = _minimal_account_data()
+        data["devices"] = [
+            {"id": "charger", "deviceType": "CHARGE_POINTS"},
+            {"id": "ev", "vehicleBatterySize": 77},
+        ]
+        result = await process_api_data(data, ACCOUNT, api, {})
+        assert result[ACCOUNT]["vehicle_battery_size_in_kwh"] == pytest.approx(77.0)
 
     @pytest.mark.asyncio
     async def test_no_vehicle_gives_none_battery(self):
@@ -517,7 +572,6 @@ class TestProcessApiDataDevices:
 
 
 class TestProcessApiDataElectricityReading:
-
     _SUPPLY_POINT = {
         "id": "esp-001",
         "pod": "IT001E12345678901",
@@ -574,7 +628,6 @@ class TestProcessApiDataElectricityReading:
 
 
 class TestProcessApiDataAvailableProducts:
-
     @pytest.mark.asyncio
     async def test_available_products_stored(self):
         api = _make_api()
@@ -589,3 +642,133 @@ class TestProcessApiDataAvailableProducts:
         data = _minimal_account_data()
         result = await process_api_data(data, ACCOUNT, api, None)
         assert result[ACCOUNT]["available_products"] == {}
+
+
+# ---------------------------------------------------------------------------
+# SmartFlex vehicle helpers (vehicleVariant is deprecated by the API)
+# ---------------------------------------------------------------------------
+
+
+class TestVehicleHelpers:
+    def test_battery_size_prefers_current_field(self):
+        device = {"vehicleBatterySize": "60", "vehicleVariant": {"batterySize": 50}}
+        assert device_battery_size_kwh(device) == pytest.approx(60.0)
+
+    def test_battery_size_none_when_missing_or_invalid(self):
+        assert device_battery_size_kwh({}) is None
+        assert device_battery_size_kwh({"vehicleBatterySize": "n/a"}) is None
+
+    def test_model_combines_make_and_model(self):
+        assert device_model({"make": "Tesla", "model": "Model 3"}) == "Tesla Model 3"
+
+    def test_model_falls_back_to_legacy_variant(self):
+        assert device_model({"vehicleVariant": {"model": "ID.3"}}) == "ID.3"
+
+    def test_model_none_when_unknown(self):
+        assert device_model({"make": None, "model": ""}) is None
+
+
+# ---------------------------------------------------------------------------
+# build_electricity_reading (issue #26: negative deltas across registers)
+# ---------------------------------------------------------------------------
+
+POD = "IT001E00000001"
+
+
+def _m(value, read_at, register="R1", supply_point=POD, quality="ACTUAL"):
+    return {
+        "value": value,
+        "readAt": read_at,
+        "unit": "kWh",
+        "source": "DSO",
+        "registerId": register,
+        "readingQuality": quality,
+        "supplyPointId": supply_point,
+    }
+
+
+class TestBuildElectricityReading:
+    def test_delta_between_two_readings_of_same_register(self):
+        entry = build_electricity_reading(
+            [_m(100.0, "2026-11-01T00:00:00Z"), _m(112.5, "2026-11-02T00:00:00Z")],
+            POD,
+            "A-1",
+        )
+        assert entry["value"] == pytest.approx(12.5)
+        assert entry["start"] == "2026-11-01T00:00:00Z"
+        assert entry["end_register_value"] == 112.5
+        assert entry["register_id"] == "R1"
+
+    def test_readings_are_sorted_by_time(self):
+        entry = build_electricity_reading(
+            [_m(112.5, "2026-11-02T00:00:00Z"), _m(100.0, "2026-11-01T00:00:00Z")],
+            POD,
+            "A-1",
+        )
+        assert entry["value"] == pytest.approx(12.5)
+
+    def test_issue_26_other_register_is_not_subtracted(self):
+        # Values from the report: 34284.06 then 28198.24 on a different register.
+        entry = build_electricity_reading(
+            [
+                _m(34270.00, "2026-10-07T00:00:00Z", register="R1"),
+                _m(34284.06, "2026-10-08T00:00:00Z", register="R1"),
+                _m(28198.24, "2026-10-08T00:00:00Z", register="R2"),
+                _m(28210.00, "2026-10-09T00:00:00Z", register="R2"),
+            ],
+            POD,
+            "A-1",
+        )
+        assert entry["register_id"] == "R2"
+        assert entry["value"] == pytest.approx(11.76)
+
+    def test_readings_of_another_supply_point_are_ignored(self):
+        entry = build_electricity_reading(
+            [
+                _m(4403.98, "2026-10-08T00:00:00Z"),
+                _m(1567.54, "2026-10-09T00:00:00Z", supply_point="PDR-GAS"),
+            ],
+            POD,
+            "A-1",
+        )
+        assert entry["end_register_value"] == 4403.98
+        assert entry["value"] is None
+
+    def test_negative_delta_on_same_register_is_discarded(self):
+        entry = build_electricity_reading(
+            [_m(200.0, "2026-11-01T00:00:00Z"), _m(150.0, "2026-11-02T00:00:00Z")],
+            POD,
+            "A-1",
+        )
+        assert entry["value"] is None
+        assert entry["end_register_value"] == 150.0
+
+    def test_single_reading_has_no_delta(self):
+        entry = build_electricity_reading(
+            [_m(100.0, "2026-11-01T00:00:00Z")], POD, "A-1"
+        )
+        assert entry["value"] is None
+        assert entry["start"] is None
+
+    def test_same_timestamp_is_not_a_previous_reading(self):
+        entry = build_electricity_reading(
+            [_m(100.0, "2026-11-01T00:00:00Z"), _m(100.0, "2026-11-01T00:00:00Z")],
+            POD,
+            "A-1",
+        )
+        assert entry["value"] is None
+
+    def test_missing_metadata_is_treated_as_one_register(self):
+        older = _m(10.0, "2026-11-01T00:00:00Z", register=None, supply_point=None)
+        newer = _m(11.0, "2026-11-02T00:00:00Z", register=None, supply_point=None)
+        entry = build_electricity_reading([older, newer], POD, "A-1")
+        assert entry["value"] == pytest.approx(1.0)
+
+    def test_no_usable_measurements_returns_none(self):
+        assert build_electricity_reading([], POD, "A-1") is None
+        assert (
+            build_electricity_reading(
+                [{"value": None, "readAt": "2026-11-01T00:00:00Z"}], POD, "A-1"
+            )
+            is None
+        )

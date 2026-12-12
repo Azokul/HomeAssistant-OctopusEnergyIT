@@ -3,12 +3,15 @@
     "abort": {
       "already_configured": "Device is already configured",
       "reconfigure_failed": "Reconfiguration failed",
-      "reconfigure_successful": "Reconfiguration successful"
+      "reconfigure_successful": "Reconfiguration successful",
+      "reauth_successful": "Re-authentication was successful",
+      "wrong_account": "The email belongs to a different Octopus account than the one configured. Add it as a new integration instead."
     },
     "error": {
       "invalid_auth": "Email or password are invalid.",
       "no_accounts": "No accounts found for this user",
-      "unknown": "Unexpected error occurred"
+      "unknown": "Unexpected error occurred",
+      "cannot_connect": "Failed to connect"
     },
     "step": {
       "user": {
@@ -26,21 +29,18 @@
           "email": "Email",
           "password": "Password"
         }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Octopus Energy Italy",
+        "description": "The password for {email} is no longer accepted. Enter the current password.",
+        "data": {
+          "password": "Password"
+        }
       }
     }
   },
   "options": {
-    "error": {
-      "invalid_auth": "Email or password are invalid."
-    },
     "step": {
-      "init": {
-        "title": "Octopus Energy Italy options",
-        "menu_options": {
-          "pricing": "Price and costs",
-          "credentials": "Credentials"
-        }
-      },
       "pricing": {
         "title": "Price and costs",
         "description": "The current price is (PUN of the band × (1 + losses) + Octopus spread + network and system charges + excise) × (1 + VAT). Spread and F1/F2/F3 rates come from the API; the rest are the values on your bill. The PUN entities come from the \"Prezzi PUN del mese\" integration.",
@@ -56,15 +56,12 @@
           "import_statistics": "Import daily consumption and cost into statistics",
           "self_consumption_entity": "Solar self-consumption energy (optional, for the money saved)"
         }
-      },
-      "credentials": {
-        "title": "Credentials",
-        "description": "Update the credentials used by the integration.",
-        "data": {
-          "email": "Email",
-          "password": "Password"
-        }
       }
+    }
+  },
+  "device": {
+    "public_tariffs": {
+      "name": "Octopus Energy public tariffs"
     }
   },
   "exceptions": {
@@ -76,12 +73,70 @@
     },
     "ready_time_update_failed": {
       "message": "Unable to update the charge end time. Check the log for details."
+    },
+    "invalid_auth": {
+      "message": "The Octopus Energy Italy credentials were rejected. Reauthenticate the integration."
+    },
+    "cannot_connect": {
+      "message": "Unable to connect to the Octopus Energy Italy API."
+    },
+    "no_accounts": {
+      "message": "No Octopus Energy Italy account was found for this login."
+    },
+    "update_failed": {
+      "message": "Unable to fetch data for any Octopus Energy Italy account."
+    },
+    "public_tariffs_unavailable": {
+      "message": "The public Octopus Energy Italy tariffs are unavailable and no cached copy exists."
+    },
+    "device_not_found": {
+      "message": "No Octopus smart device with ID {device_id} was found in a loaded Octopus Energy Italy entry."
+    },
+    "invalid_target_time": {
+      "message": "Invalid target time {time}: use HH:MM between {start} and {end}."
+    },
+    "set_preferences_failed": {
+      "message": "Octopus Energy Italy did not accept the new charging preferences. Check the log for details."
+    },
+    "boost_charge_failed": {
+      "message": "Octopus Energy Italy did not start the boost charge. Check the log for details."
+    },
+    "boost_cancel_failed": {
+      "message": "Octopus Energy Italy did not cancel the boost charge. Check the log for details."
+    },
+    "device_unavailable": {
+      "message": "The data of this Octopus smart device is not available right now."
+    },
+    "boost_end_in_past": {
+      "message": "The boost end time must be in the future."
+    },
+    "gas_account_ambiguous": {
+      "message": "No single Octopus gas supply found: set account_number when more than one account has gas."
+    },
+    "gas_account_not_found": {
+      "message": "No gas supply found for that Octopus account."
+    },
+    "gas_reading_below_last": {
+      "message": "The reading {reading} m³ is lower than the last registered reading ({last} m³). Check the value."
+    },
+    "gas_reading_invalid": {
+      "message": "Octopus rejected the reading as not valid."
+    },
+    "gas_reading_not_needed": {
+      "message": "Octopus does not need a reading at the moment."
+    },
+    "gas_reading_failed": {
+      "message": "The gas reading could not be sent to Octopus. Check the log for details."
     }
   },
   "issues": {
     "no_electricity_tariff": {
       "title": "No active electricity tariff",
       "description": "No active electricity product was found for account {account_number}. This is expected while onboarding or during a transition from another supplier, before Octopus registers an active tariff — electricity price and tariff sensors will be unavailable until then. This issue clears automatically once a tariff is registered, no action is required."
+    },
+    "device_reauthentication_required": {
+      "title": "Octopus smart device needs to be reconnected",
+      "description": "The connection between Octopus and **{device}** has expired, so smart charging cannot control it. Reconnect the device in the Octopus Energy app; this issue clears automatically afterwards."
     }
   },
   "entity": {
@@ -228,6 +283,9 @@
       },
       "electricity_month_forecast": {
         "name": "Electricity month-end forecast"
+      },
+      "last_charging_session": {
+        "name": "Last charging session"
       }
     },
     "binary_sensor": {
@@ -246,11 +304,70 @@
     "number": {
       "ev_charge_target_number": {
         "name": "Energy to add to EV"
+      },
+      "smart_charging_discount": {
+        "name": "Intelligent Octopus discount"
       }
     },
     "select": {
       "ev_ready_time_select": {
         "name": "EV charge end time"
+      }
+    }
+  },
+  "services": {
+    "set_device_preferences": {
+      "name": "Set device preferences",
+      "description": "Sets the SmartFlex charge target and ready-by time of an Octopus smart device.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Kraken ID of the smart device (shown in the device attributes)."
+        },
+        "target_percentage": {
+          "name": "Target state of charge",
+          "description": "Target state of charge, 10–100%."
+        },
+        "target_time": {
+          "name": "Ready-by time",
+          "description": "Time the charge must be completed by, within the window allowed by the device (usually 04:00–11:00 or 04:00–17:00)."
+        }
+      }
+    },
+    "boost_charge": {
+      "name": "Boost charge",
+      "description": "Starts an immediate (boost) charge of an Octopus smart device, optionally up to a target state of charge or until a given time.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Kraken ID of the smart device (shown in the device attributes)."
+        },
+        "target_percentage": {
+          "name": "Target state of charge",
+          "description": "Stop the boost at this state of charge (10–100%)."
+        },
+        "end_time": {
+          "name": "End time",
+          "description": "Stop the boost at this time."
+        }
+      }
+    },
+    "submit_gas_reading": {
+      "name": "Submit gas reading",
+      "description": "Sends a gas meter self-reading (whole cubic metres) to Octopus Energy Italy.",
+      "fields": {
+        "reading": {
+          "name": "Meter reading",
+          "description": "Value shown by the gas meter, in whole cubic metres (black digits only)."
+        },
+        "reading_date": {
+          "name": "Reading date",
+          "description": "Day the meter was read; today if omitted."
+        },
+        "account_number": {
+          "name": "Account number",
+          "description": "Only needed when more than one Octopus account has a gas supply."
+        }
       }
     }
   }

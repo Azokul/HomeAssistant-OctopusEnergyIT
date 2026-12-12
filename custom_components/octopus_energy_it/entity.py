@@ -56,13 +56,52 @@ def device_schedule_setting(device: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+CAPABILITY_BOOST = "FlexTriggerBoostChargeCapability"
+CAPABILITY_SUSPEND = "FlexSuspendDeviceCapability"
+CAPABILITY_PREFERENCES = "FlexUpdatePreferencesCapability"
+
+DEFAULT_TIME_WINDOW = ("04:00", "17:00")
+
+# Device states in which Kraken accepts a boost charge (if not suspended). Each
+# one implies the device has completed onboarding.
+BOOSTABLE_STATES = {"SMART_CONTROL_CAPABLE", "SMART_CONTROL_IN_PROGRESS", "BOOSTING"}
+
+
+def boost_flags(device: dict[str, Any]) -> tuple[bool, bool]:
+    """Return ``(boost_active, boost_available)`` from a device's status."""
+    status = device.get("status") or {}
+    state = (status.get("currentState") or "").upper()
+    active = "BOOST" in state
+    available = not status.get("isSuspended", False) and state in BOOSTABLE_STATES
+    return active, available
+
+
+def device_supports(device: dict[str, Any], capability: str) -> bool | None:
+    """Return whether the device lists *capability*; None if capabilities are unknown."""
+    capabilities = device.get("capabilities")
+    if not isinstance(capabilities, list):
+        return None
+    return any(
+        isinstance(item, dict) and item.get("__typename") == capability
+        for item in capabilities
+    )
+
+
+def device_time_window(device: dict[str, Any] | None) -> tuple[str, str]:
+    """Return the (from, to) HH:MM window allowed for the ready-by time."""
+    setting = device_schedule_setting(device or {}) or {}
+    time_from, time_to = setting.get("timeFrom"), setting.get("timeTo")
+    if not time_from or not time_to:
+        return DEFAULT_TIME_WINDOW
+    return str(time_from)[:5], str(time_to)[:5]
+
+
 def resolve_account_numbers(
     entry: ConfigEntry,
     coordinator,
     primary_account_number: str | None = None,
 ) -> list[str]:
-    """
-    Return the list of account numbers for this config entry.
+    """Return the list of account numbers for this config entry.
 
     Falls back progressively:
     1. ``entry.data["account_numbers"]``
@@ -203,6 +242,5 @@ class OctopusPublicProductsEntity(CoordinatorEntity):
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_identifier)},
             manufacturer="Octopus Energy Italy",
-            name="Octopus Energy Public Tariffs",
-            model="Octopus Energy Public Tariffs",
+            translation_key="public_tariffs",
         )

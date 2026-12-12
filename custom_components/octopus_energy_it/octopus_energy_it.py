@@ -1,5 +1,4 @@
-"""
-Provide the OctopusEnergyIT class for interacting with the Octopus Energy API.
+"""Provide the OctopusEnergyIT class for interacting with the Octopus Energy API.
 
 Includes methods for authentication, fetching account details,
 managing devices, and retrieving electricity usage and tariff data.
@@ -7,20 +6,21 @@ managing devices, and retrieving electricity usage and tariff data.
 
 import asyncio
 import copy
+from datetime import UTC, date, datetime, timedelta
 import json
 import logging
-from datetime import UTC, datetime
+import time
 
-import jwt
+import aiohttp
 from homeassistant.exceptions import ConfigEntryNotReady
-from python_graphql_client import GraphqlClient
+import jwt
 
 from .const import (
+    LOG_API_RESPONSES,
+    LOG_TOKEN_RESPONSES,
     LOGIN_INITIAL_DELAY,
     LOGIN_MAX_DELAY,
     LOGIN_RETRIES,
-    LOG_API_RESPONSES,
-    LOG_TOKEN_RESPONSES,
     TOKEN_AUTO_REFRESH_INTERVAL,
     TOKEN_REFRESH_MARGIN,
 )
@@ -28,6 +28,13 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 GRAPH_QL_ENDPOINT = "https://api.oeit-kraken.energy/v1/graphql/"
+GRAPHQL_REQUEST_TIMEOUT = 30  # seconds, per request
+TRANSPORT_ATTEMPTS = 2  # one retry on network/DNS errors
+TRANSPORT_RETRY_DELAY = 2  # seconds
+# After the API refuses the login with a plain HTTP 4xx (not a GraphQL error),
+# do not try to log in again for this long: retrying at every 30-second update
+# only adds load while the block lasts.
+LOGIN_BLOCKED_COOLDOWN = 5 * 60  # seconds
 ELECTRICITY_LEDGER = "ELECTRICITY_LEDGER"
 
 # Global token manager to prevent redundant token requests
@@ -37,7 +44,9 @@ query ComprehensiveDataQuery($accountNumber: String!) {
   account(accountNumber: $accountNumber) {
     id
     ledgers {
-      balance
+      balanceDetails {
+        amountAsMinorUnits
+      }
       ledgerType
     }
     properties {
@@ -182,25 +191,11 @@ query ComprehensiveDataQuery($accountNumber: String!) {
       }
     }
   }
-  completedDispatches(accountNumber: $accountNumber) {
-    delta
-    deltaKwh
-    end
-    endDt
-    meta {
-      location
-      source
-    }
-    start
-    startDt
-  }
   devices(accountNumber: $accountNumber) {
     status {
-      current
       currentState
       isSuspended
     }
-    provider
     preferences {
       mode
       schedules {
@@ -236,22 +231,41 @@ query ComprehensiveDataQuery($accountNumber: String!) {
       message
       publishedAt
     }
+    capabilities {
+      __typename
+    }
+    reAuthenticationState {
+      isEligible
+    }
     ... on SmartFlexVehicle {
       id
       name
       status {
-        current
         currentState
         isSuspended
       }
-      vehicleVariant {
-        model
-        batterySize
-      }
+      make
+      model
+      vehicleBatterySize
+      chargePointPowerOutput
     }
   }
 }
 """
+
+# Fast-cycle query: only the SmartFlex devices block of COMPREHENSIVE_QUERY.
+DEVICES_QUERY = (
+    "\nquery DevicesQuery($accountNumber: String!) {\n"
+    + COMPREHENSIVE_QUERY[COMPREHENSIVE_QUERY.index("  devices(accountNumber") :]
+)
+
+# Two-speed polling: account, balances, tariffs and contracts change rarely,
+# so the full query runs at most this often; the other polls only refresh the
+# devices (status, preferences) and their planned dispatches.
+ACCOUNT_REFRESH = 15 * 60  # seconds
+# Kraken allows 5 flexPlannedDispatches requests a minute per user (shared
+# with the Octopus app): stay at 4 a minute in total, whatever the devices.
+DISPATCH_REQUESTS_PER_MINUTE = 4
 
 # Query to get latest gas meter readings
 GAS_METER_READINGS_QUERY = """
@@ -315,6 +329,15 @@ query ElectricityMeasurements(
           unit
           readAt
           source
+          metaData {
+            utilityFilters {
+              ... on ElectricityFiltersOutput {
+                registerId
+                readingQuality
+                marketSupplyPointId
+              }
+            }
+          }
         }
       }
     }
@@ -409,10 +432,6 @@ query {
   viewer {
     accounts {
       number
-      ledgers {
-        balance
-        ledgerType
-      }
     }
   }
 }
@@ -455,12 +474,159 @@ mutation updateBoostCharge($input: UpdateBoostChargeInput!) {
 """
 
 
+LOGIN_MUTATION = """
+mutation krakenTokenAuthentication($email: String!, $password: String!) {
+  obtainKrakenToken(input: { email: $email, password: $password }) {
+    token
+    payload
+    refreshToken
+    refreshExpiresIn
+  }
+}
+"""
+
+REFRESH_TOKEN_MUTATION = """
+mutation krakenTokenRefresh($refreshToken: String!) {
+  obtainKrakenToken(input: { refreshToken: $refreshToken }) {
+    token
+    payload
+    refreshToken
+    refreshExpiresIn
+  }
+}
+"""
+
+
+CHARGING_SESSION_FIELDS = """
+chargingSessions(last: $last, before: $before) {
+  pageInfo {
+    hasPreviousPage
+  }
+  edges {
+    node {
+      start
+      end
+      stateOfChargeChange
+      stateOfChargeFinal
+      energyAdded {
+        value
+        unit
+      }
+      cost {
+        amountAsMinorUnits
+        currencyDetails {
+          iso4217CurrencyCode
+        }
+      }
+      ... on SmartFlexChargingSession {
+        type
+      }
+    }
+  }
+}
+"""
+
+CHARGING_SESSIONS_QUERY = f"""
+query ChargingSessions(
+  $accountNumber: String!, $deviceId: String!, $last: Int!, $before: DateTime
+) {{
+  devices(accountNumber: $accountNumber, deviceId: $deviceId) {{
+    id
+    ... on SmartFlexChargePoint {{
+      {CHARGING_SESSION_FIELDS}
+    }}
+    ... on SmartFlexVehicle {{
+      {CHARGING_SESSION_FIELDS}
+    }}
+  }}
+}}
+"""
+
+# Meter readings change about once a day: refresh them at most this often.
+READINGS_REFRESH = 30 * 60  # seconds
+
+# Charging sessions change rarely: refresh them at most this often.
+CHARGING_SESSION_REFRESH = 15 * 60  # seconds
+# Sessions requested on each refresh; a session lasts hours, so a handful is
+# enough between two refreshes 15 minutes apart.
+CHARGING_SESSION_RECENT = 10
+# Once per device and Home Assistant run, the whole history is read in pages
+# (``before`` is a DateTime, not a cursor), so the statistics can be backfilled
+# after a first install or a long downtime.
+CHARGING_SESSION_PAGE = 50
+CHARGING_SESSION_MAX_PAGES = 10
+
+SUBMIT_GAS_SELF_READING_MUTATION = """
+mutation SubmitGasSelfReading($input: SubmitGasSelfReadingInput!) {
+  submitGasSelfReading(input: $input) {
+    submitted
+  }
+}
+"""
+
+RATE_LIMIT_INFO_QUERY = """
+query RateLimitInfo {
+  rateLimitInfo {
+    pointsAllowanceRateLimit {
+      limit
+      remainingPoints
+      usedPoints
+      ttl
+      isBlocked
+    }
+    fieldSpecificRateLimits(first: 50) {
+      edges {
+        node {
+          field
+          rate
+          ttl
+          isBlocked
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def round_up_to_half_hour(moment: datetime) -> datetime:
+    """Round *moment* up to the next :00 or :30 (Kraken rejects other boost end times)."""
+    aligned = moment.replace(second=0, microsecond=0)
+    if aligned.minute % 30 or aligned != moment:
+        aligned += timedelta(minutes=30 - aligned.minute % 30)
+    return aligned
+
+
+class OctopusEnergyITError(Exception):
+    """Base error of the Octopus Energy Italy API client."""
+
+
+class OctopusEnergyITAuthError(OctopusEnergyITError):
+    """The API rejected the credentials."""
+
+
+class OctopusEnergyITConnectionError(OctopusEnergyITError):
+    """The API could not be reached or answered unexpectedly."""
+
+
+class OctopusEnergyITRequestError(OctopusEnergyITError):
+    """The API rejected a request; ``code`` holds the Kraken error code."""
+
+    def __init__(self, code: str | None, message: str) -> None:
+        """Store the Kraken error *code* next to the message."""
+        super().__init__(message)
+        self.code = code
+
+
 class TokenManager:
     """Store and validate auth token details."""
 
     def __init__(self) -> None:
+        """Start without any token."""
         self._token: str | None = None
         self._expiry: float | None = None
+        self._refresh_token: str | None = None
+        self._refresh_expiry: float | None = None
 
     @property
     def token(self) -> str | None:
@@ -506,7 +672,7 @@ class TokenManager:
             decoded = jwt.decode(token, options={"verify_signature": False})
             exp = decoded.get("exp")
             self._expiry = float(exp) if exp is not None else None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any undecodable token: use a fixed lifetime
             now = datetime.now(UTC).timestamp()
             self._expiry = now + TOKEN_AUTO_REFRESH_INTERVAL
             _LOGGER.debug(
@@ -516,27 +682,164 @@ class TokenManager:
             )
 
     def clear(self) -> None:
-        """Forget the current token."""
+        """Forget the current access token (the refresh token is kept)."""
         self._token = None
         self._expiry = None
 
+    # -- refresh token --------------------------------------------------
+
+    def set_refresh_token(
+        self, refresh_token: str | None, expires_at: float | None
+    ) -> None:
+        """Store the refresh token and its expiry (Unix timestamp)."""
+        self._refresh_token = refresh_token or None
+        self._refresh_expiry = float(expires_at) if expires_at is not None else None
+
+    @property
+    def refresh_token(self) -> str | None:
+        """Return the refresh token while it is still usable, else None."""
+        token = getattr(self, "_refresh_token", None)
+        expiry = getattr(self, "_refresh_expiry", None)
+        if not token:
+            return None
+        if (
+            expiry is not None
+            and datetime.now(UTC).timestamp() >= expiry - TOKEN_REFRESH_MARGIN
+        ):
+            return None
+        return token
+
+    def clear_refresh_token(self) -> None:
+        """Forget the refresh token."""
+        self._refresh_token = None
+        self._refresh_expiry = None
+
+
+def _is_http_refusal(status: int | None) -> bool:
+    """Return True for a 4xx status other than 429 (too many requests)."""
+    return status is not None and 400 <= status < 500 and status != 429
+
+
+class _GraphQLClient:
+    """Minimal async GraphQL client backed by aiohttp.
+
+    Dependency-free replacement for the abandoned ``python-graphql-client``
+    package (issue #23). It implements only the ``execute_async`` surface this
+    integration uses. ``aiohttp`` ships with Home Assistant core, so unlike the
+    external package it can never fail to install — which was the cause of the
+    "No module named 'python_graphql_client'" error that broke the config flow.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        headers: dict | None = None,
+        *,
+        session: aiohttp.ClientSession | None = None,
+        timeout: float = GRAPHQL_REQUEST_TIMEOUT,
+    ) -> None:
+        """Store the GraphQL *endpoint*, default *headers* and HTTP *session*.
+
+        Pass a long-lived session (the integration creates one per entry):
+        opening a new session per request re-resolves DNS and re-does the TLS
+        handshake every time, which caused the intermittent "Timeout while
+        contacting DNS servers" failures (issue #22). Without a session a
+        short-lived one is created per call.
+        """
+        self.endpoint = endpoint
+        self.headers = headers or {}
+        self._session = session
+        self._timeout = timeout
+
+    async def execute_async(
+        self,
+        query: str,
+        variables: dict | None = None,
+        operation_name: str | None = None,
+        headers: dict | None = None,
+    ) -> dict:
+        """Execute a GraphQL request and return the parsed JSON response.
+
+        Raises ``aiohttp.ClientError`` or ``TimeoutError`` on transport
+        failures and on HTTP errors whose body is not a GraphQL JSON payload.
+        """
+        body: dict = {"query": query}
+        if variables:
+            body["variables"] = variables
+        if operation_name:
+            body["operationName"] = operation_name
+
+        request_headers = {**self.headers, **(headers or {})}
+        if self._session is not None:
+            return await self._post(self._session, body, request_headers)
+        async with aiohttp.ClientSession() as session:
+            return await self._post(session, body, request_headers)
+
+    async def _post(
+        self, session: aiohttp.ClientSession, body: dict, headers: dict
+    ) -> dict:
+        async with session.post(
+            self.endpoint,
+            json=body,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=self._timeout),
+        ) as response:
+            if response.status != 200:
+                # GraphQL servers may answer 4xx with a JSON "errors" payload:
+                # hand it to the caller; anything else is a transport error.
+                try:
+                    payload = await response.json(content_type=None)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and "errors" in payload:
+                    return payload
+                response.raise_for_status()
+            return await response.json(content_type=None)
+
 
 class OctopusEnergyIT:
-    def __init__(self, email: str, password: str):
-        """
-        Initialize the OctopusEnergyIT API client.
+    """Client for the Octopus Energy Italy (Kraken) GraphQL API."""
+
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """Initialize the OctopusEnergyIT API client.
 
         Args:
             email: The email address for the Octopus Energy Italy account
             password: The password for the Octopus Energy Italy account
+            session: Long-lived aiohttp session without a cookie jar;
+                recommended outside tests
 
         """
         self._email = email
         self._password = password
+        self._session = session
+        # True after the API rejected the credentials (KT-CT-1138).
+        self.auth_failed = False
 
         self._token_manager = TokenManager()
         self._login_lock = asyncio.Lock()
         self._missing_device_logged_accounts: set[str] = set()
+        # cache key -> (fetched_at timestamp, readings); readings change daily
+        self._readings_cache: dict[tuple, tuple[float, list[dict]]] = {}
+        # device_id -> last planned dispatches fetched successfully
+        self._last_dispatches: dict[str, list[dict]] = {}
+        # device_id -> when its planned dispatches were last requested
+        self._dispatches_requested_at: dict[str, float] = {}
+        # account_number -> (fetched_at, {"account", "products", "gas_products"})
+        self._account_cache: dict[str, tuple[float, dict]] = {}
+        # device_id -> (fetched_at timestamp, charging sessions, oldest first)
+        self._charging_sessions: dict[str, tuple[float, list[dict]]] = {}
+        # devices whose whole session history was read in this run
+        self._sessions_backfilled: set[str] = set()
+        # HTTP status of the last request that failed with a plain 4xx response
+        self._last_http_error: int | None = None
+        # time.monotonic() before which login() does not contact the API
+        self._login_blocked_until = 0.0
 
     @property
     def _token(self):
@@ -552,7 +855,9 @@ class OctopusEnergyIT:
         headers = self._get_auth_headers() if use_auth else {}
         if additional_headers:
             headers.update(additional_headers)
-        return GraphqlClient(endpoint=GRAPH_QL_ENDPOINT, headers=headers)
+        return _GraphQLClient(
+            endpoint=GRAPH_QL_ENDPOINT, headers=headers, session=self._session
+        )
 
     async def _execute_graphql(
         self,
@@ -568,14 +873,43 @@ class OctopusEnergyIT:
             return None
 
         client = self._get_graphql_client(use_auth=require_auth)
-        try:
-            response = await client.execute_async(
-                query=query,
-                variables=variables or {},
-            )
-        except Exception as exc:
-            _LOGGER.error("GraphQL request failed: %s", exc)
-            return None
+        response = None
+        self._last_http_error = None
+        for attempt in range(1, TRANSPORT_ATTEMPTS + 1):
+            try:
+                response = await client.execute_async(
+                    query=query,
+                    variables=variables or {},
+                )
+                break
+            except aiohttp.ClientResponseError as exc:
+                if _is_http_refusal(exc.status):
+                    # A refusal (e.g. 403 from the load balancer) is not a
+                    # network blip: retrying at once would only be refused again.
+                    self._last_http_error = exc.status
+                    _LOGGER.error("GraphQL request refused: HTTP %s", exc.status)
+                    return None
+                if attempt < TRANSPORT_ATTEMPTS:
+                    await asyncio.sleep(TRANSPORT_RETRY_DELAY)
+                    continue
+                _LOGGER.error("GraphQL request failed: %s", exc)
+                return None
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                if attempt < TRANSPORT_ATTEMPTS:
+                    # One quick retry absorbs transient DNS/network blips
+                    # (issue #25) instead of failing the whole update cycle.
+                    _LOGGER.debug(
+                        "GraphQL transport error (%s); retrying in %ss",
+                        exc,
+                        TRANSPORT_RETRY_DELAY,
+                    )
+                    await asyncio.sleep(TRANSPORT_RETRY_DELAY)
+                    continue
+                _LOGGER.error("GraphQL request failed: %s", exc)
+                return None
+            except Exception as exc:  # noqa: BLE001 - API errors are reported as None
+                _LOGGER.error("GraphQL request failed: %s", exc)
+                return None
 
         if (
             require_auth
@@ -605,9 +939,11 @@ class OctopusEnergyIT:
     def _mask_token_response(response: dict) -> dict:
         """Return a deep copy of *response* with the token value masked for logging."""
         safe = copy.deepcopy(response)
-        token_container = safe.get("data", {}).get("obtainKrakenToken")
-        if isinstance(token_container, dict) and token_container.get("token"):
-            token_container["token"] = token_container["token"][:8] + "..." + "*" * 12
+        token_container = (safe.get("data") or {}).get("obtainKrakenToken")
+        if isinstance(token_container, dict):
+            for key in ("token", "refreshToken"):
+                if token_container.get(key):
+                    token_container[key] = token_container[key][:8] + "..." + "*" * 12
         return safe
 
     async def _attempt_login(
@@ -618,8 +954,7 @@ class OctopusEnergyIT:
         retries: int,
         delay: float,
     ) -> tuple[bool, bool, float]:
-        """
-        Execute one login attempt.
+        """Execute one login attempt.
 
         Returns ``(success, abort, new_delay)`` where:
         - success: token was stored; caller should return True.
@@ -661,6 +996,7 @@ class OctopusEnergyIT:
                     attempt,
                     retries,
                 )
+                self.auth_failed = True
                 return False, True, next_delay
 
             if error_code == "KT-CT-1199":  # Rate limit
@@ -682,14 +1018,7 @@ class OctopusEnergyIT:
             return False, False, next_delay
 
         if "data" in response and "obtainKrakenToken" in response["data"]:
-            token_data = response["data"]["obtainKrakenToken"]
-            token = token_data.get("token")
-            payload = token_data.get("payload")
-            if token:
-                if payload and isinstance(payload, dict) and "exp" in payload:
-                    self._token_manager.set_token(token, payload["exp"])
-                else:
-                    self._token_manager.set_token(token)
+            if self._store_token_data(response["data"]["obtainKrakenToken"]):
                 return True, False, next_delay
             _LOGGER.error(
                 "No token in response despite success (attempt %s of %s)",
@@ -704,44 +1033,108 @@ class OctopusEnergyIT:
         await asyncio.sleep(delay)
         return False, False, next_delay
 
+    def _store_token_data(self, token_data: dict | None) -> bool:
+        """Store the access and refresh tokens of an obtainKrakenToken result."""
+        if not isinstance(token_data, dict) or not token_data.get("token"):
+            return False
+        token = token_data["token"]
+        payload = token_data.get("payload")
+        if isinstance(payload, dict) and "exp" in payload:
+            self._token_manager.set_token(token, payload["exp"])
+        else:
+            self._token_manager.set_token(token)
+        if token_data.get("refreshToken"):
+            self._token_manager.set_refresh_token(
+                token_data["refreshToken"], token_data.get("refreshExpiresIn")
+            )
+        return True
+
+    async def _refresh_access_token(self) -> bool:
+        """Renew the access token with the refresh token (no password sent)."""
+        refresh_token = self._token_manager.refresh_token
+        if not refresh_token:
+            return False
+        response = await self._execute_graphql(
+            REFRESH_TOKEN_MUTATION,
+            variables={"refreshToken": refresh_token},
+            require_auth=False,
+            retry_on_token_error=False,
+        )
+        token_data = ((response or {}).get("data") or {}).get("obtainKrakenToken")
+        if isinstance(response, dict) and not response.get("errors"):
+            if self._store_token_data(token_data):
+                _LOGGER.debug("Access token renewed with the refresh token")
+                return True
+        if response is None:
+            # The request itself failed, so the refresh token was not judged:
+            # keep it for the next attempt.
+            return False
+        _LOGGER.debug("Refresh token rejected; falling back to a password login")
+        self._token_manager.clear_refresh_token()
+        return False
+
+    async def authenticate(self) -> None:
+        """Log in, raising a typed error on failure.
+
+        Raises ``OctopusEnergyITAuthError`` for rejected credentials and
+        ``OctopusEnergyITConnectionError`` for anything else.
+        """
+        if await self.login():
+            return
+        if self.auth_failed:
+            raise OctopusEnergyITAuthError("Invalid credentials")
+        raise OctopusEnergyITConnectionError("Unable to reach the Octopus API")
+
     async def login(self) -> bool:
-        """Login and obtain a new token."""
+        """Obtain a new access token (refresh token first, then password)."""
         async with self._login_lock:
             if self._token_manager.is_valid:
                 _LOGGER.debug("Token still valid after lock, skipping login")
                 return True
 
-            query = """
-            mutation krakenTokenAuthentication(
-                $email: String!, $password: String!
-            ) {
-              obtainKrakenToken(
-                  input: { email: $email, password: $password }
-              ) {
-                token
-                payload
-              }
-            }
-            """
+            if time.monotonic() < self._login_blocked_until:
+                _LOGGER.debug("Login refused by the API recently; not retrying yet")
+                return False
+
+            self._last_http_error = None
+            if await self._refresh_access_token():
+                self.auth_failed = False
+                return True
+            if self._refused_by_api():
+                return False
+
+            self.auth_failed = False
             variables = {"email": self._email, "password": self._password}
             delay = float(LOGIN_INITIAL_DELAY)
 
             for attempt in range(1, LOGIN_RETRIES + 1):
                 try:
                     success, abort, delay = await self._attempt_login(
-                        query, variables, attempt, LOGIN_RETRIES, delay
+                        LOGIN_MUTATION, variables, attempt, LOGIN_RETRIES, delay
                     )
                     if success:
                         return True
-                    if abort:
+                    if abort or self._refused_by_api():
                         return False
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - retried with backoff
                     _LOGGER.error("Error during login attempt %s: %s", attempt, e)
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, LOGIN_MAX_DELAY)
 
             _LOGGER.error("All %s login attempts failed.", LOGIN_RETRIES)
             return False
+
+    def _refused_by_api(self) -> bool:
+        """Start the login cooldown if the last request got a plain HTTP 4xx."""
+        if self._last_http_error is None:
+            return False
+        _LOGGER.error(
+            "Octopus API refused the login (HTTP %s); next attempt in %s minutes",
+            self._last_http_error,
+            LOGIN_BLOCKED_COOLDOWN // 60,
+        )
+        self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
+        return True
 
     async def ensure_token(self):
         """Ensure a valid token is available, refreshing if necessary."""
@@ -787,21 +1180,26 @@ class OctopusEnergyIT:
 
     # Comprehensive data fetch in a single query
     async def fetch_all_data(self, account_number: str):
-        """
-        Fetch all data for an account including devices, dispatches and account details.
+        """Fetch all data for an account including devices, dispatches and account details.
 
         This comprehensive query consolidates multiple separate queries into one
         to minimize API calls and improve performance.
         """
         variables = {"accountNumber": account_number}
+        now = datetime.now(UTC).timestamp()
+        cached_account = self._account_cache.get(account_number)
+        devices_only = (
+            cached_account is not None and now - cached_account[0] < ACCOUNT_REFRESH
+        )
 
         try:
             _LOGGER.debug(
-                "Making API request to fetch_all_data for account %s",
+                "Making API request to fetch_all_data for account %s (%s)",
                 account_number,
+                "devices only" if devices_only else "full",
             )
             response = await self._execute_graphql(
-                COMPREHENSIVE_QUERY,
+                DEVICES_QUERY if devices_only else COMPREHENSIVE_QUERY,
                 variables=variables,
             )
 
@@ -831,8 +1229,11 @@ class OctopusEnergyIT:
             if "data" in response:
                 data = response["data"]
 
-                account_payload = data.get("account")
-                if account_payload:
+                account_payload = None if devices_only else data.get("account")
+                if devices_only or (not account_payload and cached_account):
+                    # Reuse the account part of the last full query.
+                    result.update(cached_account[1])
+                elif account_payload:
                     self.normalise_account_properties(account_payload)
                     result["account"] = account_payload
 
@@ -852,6 +1253,14 @@ class OctopusEnergyIT:
                             "Extracted %d gas products from account data",
                             len(gas_products),
                         )
+                    self._account_cache[account_number] = (
+                        now,
+                        {
+                            "account": result["account"],
+                            "products": result["products"],
+                            "gas_products": result["gas_products"],
+                        },
+                    )
                 else:
                     _LOGGER.debug("No account payload returned in response")
 
@@ -872,7 +1281,12 @@ class OctopusEnergyIT:
                     )
                     dispatch_results = await asyncio.gather(
                         *[
-                            self.fetch_flex_planned_dispatches(did)
+                            self.fetch_flex_planned_dispatches(
+                                did,
+                                min_interval=60
+                                * len(device_entries)
+                                / DISPATCH_REQUESTS_PER_MINUTE,
+                            )
                             for did, _ in device_entries
                         ],
                         return_exceptions=True,
@@ -916,6 +1330,8 @@ class OctopusEnergyIT:
                     _LOGGER.debug(
                         "No devices found, skipping flex planned dispatches fetch"
                     )
+
+                await self._attach_charging_sessions(account_number, result["devices"])
 
                 # Log errors but don't fail if we got account data
                 if "errors" in response and result["account"]:
@@ -970,20 +1386,47 @@ class OctopusEnergyIT:
                     response.get("errors"),
                 )
                 return None
-            _LOGGER.error("API response contains neither data nor errors")
-            return None
-
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - the coordinator treats None as a failed account
             _LOGGER.error("Error fetching all data: %s", e)
             return None
+
+        _LOGGER.error("API response contains neither data nor errors")
+        return None
+
+    async def _attach_charging_sessions(
+        self, account_number: str, devices: list[dict]
+    ) -> None:
+        """Add ``chargingSessions`` and ``lastChargingSession`` to EVs and chargers."""
+        targets = [
+            device
+            for device in devices
+            if device.get("id")
+            and device.get("deviceType") in ("ELECTRIC_VEHICLES", "CHARGE_POINTS")
+        ]
+        results = await asyncio.gather(
+            *[
+                self.fetch_charging_sessions(account_number, device["id"])
+                for device in targets
+            ],
+            return_exceptions=True,
+        )
+        for device, sessions in zip(targets, results, strict=True):
+            if isinstance(sessions, Exception):
+                _LOGGER.warning(
+                    "Failed to fetch charging sessions for device %s: %s",
+                    device["id"],
+                    sessions,
+                )
+                continue
+            device["chargingSessions"] = sessions
+            device["lastChargingSession"] = sessions[-1] if sessions else None
 
     @staticmethod
     def flatten_connection(connection):
         """Convert Relay-style connections to plain lists of nodes."""
         if isinstance(connection, dict):
             edges = connection.get("edges") or []
-            nodes = [edge.get("node") for edge in edges if edge and edge.get("node")]
-            return nodes
+            return [edge.get("node") for edge in edges if edge and edge.get("node")]
         return connection if isinstance(connection, list) else []
 
     def normalise_account_properties(self, account_data):
@@ -1019,10 +1462,9 @@ class OctopusEnergyIT:
             return "0"
         try:
             cents = float(amount) * 100.0
-            formatted = f"{cents:.6f}".rstrip("0").rstrip(".")
-            return formatted or "0"
         except (TypeError, ValueError):
             return "0"
+        return f"{cents:.6f}".rstrip("0").rstrip(".") or "0"
 
     def build_electricity_product_entry(self, supply_point, agreement):
         """Create a simplified product descriptor for electricity tariffs."""
@@ -1288,8 +1730,9 @@ class OctopusEnergyIT:
     async def set_device_preferences(
         self,
         device_id: str,
-        target_percentage: int,
+        target_percentage: float,
         target_time: str,
+        time_window: tuple[str, str] = ("04:00", "17:00"),
     ) -> bool:
         """Set device charging preferences using the SmartFlex API."""
         if not await self.ensure_token():
@@ -1297,8 +1740,7 @@ class OctopusEnergyIT:
             return False
 
         original_percentage = target_percentage
-        target_percentage = int(round(target_percentage))
-        target_percentage = max(10, min(100, target_percentage))
+        target_percentage = max(10, min(100, round(target_percentage)))
         if target_percentage != original_percentage:
             _LOGGER.debug(
                 "Adjusted target percentage from %s to %s to satisfy API constraints",
@@ -1308,11 +1750,11 @@ class OctopusEnergyIT:
 
         try:
             formatted_time = self.format_time_to_hh_mm(target_time)
-            hour = int(formatted_time.split(":")[0])
-            if not 4 <= hour <= 17:
+            if not time_window[0] <= formatted_time <= time_window[1]:
                 _LOGGER.error(
-                    "Invalid target time: %s. Must be between 04:00 and 17:00.",
+                    "Invalid target time: %s. Must be between %s and %s.",
                     formatted_time,
+                    *time_window,
                 )
                 return False
         except ValueError as exc:
@@ -1400,30 +1842,42 @@ class OctopusEnergyIT:
         )
         return vehicle_devices
 
-    async def fetch_flex_planned_dispatches(self, device_id: str):
-        """Fetch planned dispatches for a SmartFlex device."""
+    async def fetch_flex_planned_dispatches(
+        self, device_id: str, *, min_interval: float = 0
+    ):
+        """Fetch planned dispatches for a SmartFlex device.
+
+        Within *min_interval* seconds of the previous request the last known
+        dispatches are returned without calling the API.
+        """
+        now = datetime.now(UTC).timestamp()
+        last_request = self._dispatches_requested_at.get(device_id)
+        if (
+            last_request is not None
+            and now - last_request < min_interval
+            and device_id in self._last_dispatches
+        ):
+            return self._last_dispatches[device_id]
+        self._dispatches_requested_at[device_id] = now
         response = await self._execute_graphql(
             FLEX_PLANNED_DISPATCHES_QUERY,
             variables={"deviceId": device_id},
         )
 
-        if not isinstance(response, dict):
-            _LOGGER.error(
-                "Invalid response fetching flex planned dispatches for %s: %s",
+        if not isinstance(response, dict) or response.get("errors"):
+            # Kraken limits flexPlannedDispatches to 5 requests a minute: on a
+            # rate limit (or any error) keep the last known plan instead of
+            # reporting that no charge is planned.
+            _LOGGER.warning(
+                "Could not refresh planned dispatches for %s, keeping the last "
+                "known ones: %s",
                 device_id,
-                response,
+                response.get("errors") if isinstance(response, dict) else response,
             )
-            return None
-
-        if errors := response.get("errors"):
-            _LOGGER.error(
-                "GraphQL errors fetching flex planned dispatches for %s: %s",
-                device_id,
-                errors,
-            )
-            return None
+            return self._last_dispatches.get(device_id)
 
         dispatches = response.get("data", {}).get("flexPlannedDispatches") or []
+        self._last_dispatches[device_id] = dispatches
         _LOGGER.debug(
             "Fetched %d flex planned dispatches for device %s",
             len(dispatches),
@@ -1431,16 +1885,28 @@ class OctopusEnergyIT:
         )
         return dispatches
 
-    async def update_boost_charge(self, device_id: str, action: str) -> str | None:
-        """
-        Trigger or cancel a boost charge for a device.
+    async def update_boost_charge(
+        self,
+        device_id: str,
+        action: str,
+        *,
+        target_percentage: int | None = None,
+        end_time: datetime | None = None,
+    ) -> str | None:
+        """Trigger or cancel a boost charge for a device.
 
-        *action* should be ``"BOOST"`` or ``"CANCEL"``.
+        *action* should be ``"BOOST"`` or ``"CANCEL"``. A boost can stop at
+        *target_percentage* (state of charge) or at *end_time*.
         Returns the device id on success, ``None`` on failure.
         """
+        boost_input: dict = {"deviceId": device_id, "action": action}
+        if target_percentage is not None:
+            boost_input["targetSocPercentage"] = int(target_percentage)
+        if end_time is not None:
+            boost_input["endTime"] = round_up_to_half_hour(end_time).isoformat()
         response = await self._execute_graphql(
             BOOST_CHARGE_MUTATION,
-            variables={"input": {"deviceId": device_id, "action": action}},
+            variables={"input": boost_input},
         )
 
         if not isinstance(response, dict):
@@ -1454,11 +1920,20 @@ class OctopusEnergyIT:
 
         if errors := response.get("errors"):
             error_messages = [(e.get("message") or "Unknown error") for e in errors]
+            reasons = [
+                reason
+                for e in errors
+                for reason in (e.get("extensions") or {}).get(
+                    "boostChargeRefusalReasons"
+                )
+                or []
+            ]
             _LOGGER.error(
-                "GraphQL errors for boost charge %s on %s: %s",
+                "Boost charge %s refused for %s: %s%s",
                 action,
                 device_id,
                 "; ".join(error_messages),
+                f" (reasons: {', '.join(map(str, reasons))})" if reasons else "",
             )
             return None
 
@@ -1468,6 +1943,17 @@ class OctopusEnergyIT:
             return None
 
         return result.get("id")
+
+    def _cached_readings(self, key: tuple) -> list[dict] | None:
+        cached = self._readings_cache.get(key)
+        if cached and datetime.now(UTC).timestamp() - cached[0] < READINGS_REFRESH:
+            return cached[1]
+        return None
+
+    def _store_readings(self, key: tuple, readings: list[dict]) -> list[dict]:
+        if readings:  # never cache an empty or failed answer
+            self._readings_cache[key] = (datetime.now(UTC).timestamp(), readings)
+        return readings
 
     async def fetch_gas_meter_readings(
         self,
@@ -1479,7 +1965,32 @@ class OctopusEnergyIT:
         first: int | None = None,
         last: int | None = None,
     ) -> list[dict]:
-        """Fetch gas meter readings for the specified PDR."""
+        """Fetch gas meter readings for the specified PDR (cached for 30 minutes)."""
+        key = ("gas", account_number, pdr, date_from, date_to, first, last)
+        if (cached := self._cached_readings(key)) is not None:
+            return cached
+        return self._store_readings(
+            key,
+            await self._fetch_gas_meter_readings(
+                account_number,
+                pdr,
+                date_from=date_from,
+                date_to=date_to,
+                first=first,
+                last=last,
+            ),
+        )
+
+    async def _fetch_gas_meter_readings(
+        self,
+        account_number: str,
+        pdr: str,
+        *,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        first: int | None = None,
+        last: int | None = None,
+    ) -> list[dict]:
         variables = {
             "accountNumber": account_number,
             "pdr": pdr,
@@ -1570,7 +2081,32 @@ class OctopusEnergyIT:
         first: int | None = None,
         last: int | None = None,
     ) -> list[dict]:
-        """Fetch electricity measurements for the given property/POD."""
+        """Fetch electricity measurements for the property/POD (cached for 30 minutes)."""
+        key = ("electricity", property_id, pod, start_on, end_on, first, last)
+        if (cached := self._cached_readings(key)) is not None:
+            return cached
+        return self._store_readings(
+            key,
+            await self._fetch_electricity_measurements(
+                property_id,
+                pod,
+                start_on=start_on,
+                end_on=end_on,
+                first=first,
+                last=last,
+            ),
+        )
+
+    async def _fetch_electricity_measurements(
+        self,
+        property_id: str,
+        pod: str,
+        *,
+        start_on: str | None = None,
+        end_on: str | None = None,
+        first: int | None = None,
+        last: int | None = None,
+    ) -> list[dict]:
         variables = {
             "propertyId": property_id,
             "pod": pod,
@@ -1625,12 +2161,16 @@ class OctopusEnergyIT:
             if isinstance(unit, str) and unit.lower() == "kwh":
                 unit = "kWh"
 
+            filters = (node.get("metaData") or {}).get("utilityFilters") or {}
             measurements.append(
                 {
                     "readAt": node.get("readAt"),
                     "value": self.to_float_or_none(node.get("value")),
                     "unit": unit,
                     "source": node.get("source"),
+                    "registerId": filters.get("registerId"),
+                    "readingQuality": filters.get("readingQuality"),
+                    "supplyPointId": filters.get("marketSupplyPointId"),
                     "raw": node,
                 }
             )
@@ -1683,11 +2223,8 @@ class OctopusEnergyIT:
                 response.get("errors") if isinstance(response, dict) else response,
             )
             return []
-        edges = (
-            ((response.get("data") or {}).get("property") or {})
-            .get("measurements", {})
-            .get("edges")
-        ) or []
+        property_data = (response.get("data") or {}).get("property") or {}
+        edges = (property_data.get("measurements") or {}).get("edges") or []
         days: dict[str, dict] = {}
         for edge in edges:
             node = (edge or {}).get("node") or {}
@@ -1711,38 +2248,157 @@ class OctopusEnergyIT:
             }
         return [days[key] for key in sorted(days, key=lambda k: days[k]["start"])]
 
-    @staticmethod
-    def format_time_to_hh_mm(time_str: str) -> str:
-        """Normalise user-provided time values to HH:MM format."""
-        try:
-            if isinstance(time_str, (int, float)):
-                if 0 <= time_str <= 23:
-                    return f"{int(time_str):02d}:00"
-                raise ValueError("Numeric hour values must be between 0 and 23")
+    async def fetch_charging_sessions(
+        self, account_number: str, device_id: str
+    ) -> list[dict]:
+        """Return the charging sessions of a device, oldest first (cached 15 min).
 
-            if isinstance(time_str, str):
-                stripped = time_str.strip()
-                if stripped.isdigit() and len(stripped) <= 2:
-                    hour = int(stripped)
-                    if 0 <= hour <= 23:
-                        return f"{hour:02d}:00"
-                    raise ValueError("Hour component must be between 0 and 23")
+        The first call for a device reads its whole history in pages; later
+        calls only the latest ``CHARGING_SESSION_RECENT`` sessions. Each session
+        is flattened by ``_flatten_charging_session``. On an error the cached
+        sessions are returned.
+        """
+        now = datetime.now(UTC).timestamp()
+        cached = self._charging_sessions.get(device_id)
+        if cached and now - cached[0] < CHARGING_SESSION_REFRESH:
+            return cached[1]
 
-                for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p"):
-                    try:
-                        dt = datetime.strptime(stripped, fmt)
-                        return f"{dt.hour:02d}:{dt.minute:02d}"
-                    except ValueError:
-                        continue
-
-                raise ValueError(
-                    f"Could not parse time: '{time_str}'."
-                    " Use HH:MM format (e.g. '05:00')"
+        backfill = device_id not in self._sessions_backfilled
+        nodes: list[dict] = []
+        before = None
+        for _page in range(CHARGING_SESSION_MAX_PAGES if backfill else 1):
+            response = await self._execute_graphql(
+                CHARGING_SESSIONS_QUERY,
+                variables={
+                    "accountNumber": account_number,
+                    "deviceId": device_id,
+                    "last": CHARGING_SESSION_PAGE
+                    if backfill
+                    else CHARGING_SESSION_RECENT,
+                    "before": before,
+                },
+            )
+            if not isinstance(response, dict) or response.get("errors"):
+                _LOGGER.debug(
+                    "No charging sessions for device %s: %s", device_id, response
                 )
+                if not nodes:
+                    return cached[1] if cached else []
+                backfill = False  # keep what was read, retry the history later
+                break
+            page, has_previous = self._session_page(response)
+            nodes = page + nodes
+            if not (backfill and has_previous and page and page[0].get("start")):
+                break
+            before = page[0]["start"]
 
-            raise ValueError(f"Unsupported time value type: {type(time_str).__name__}")
+        if backfill:
+            self._sessions_backfilled.add(device_id)
+        sessions = [self._flatten_charging_session(node) for node in nodes]
+        self._charging_sessions[device_id] = (now, sessions)
+        return sessions
 
-        except Exception as exc:
-            if isinstance(exc, ValueError):
-                raise
-            raise ValueError(f"Error processing time '{time_str}': {exc!s}")
+    @staticmethod
+    def _session_page(response: dict) -> tuple[list[dict], bool]:
+        """Return the session nodes of a response and whether older ones exist."""
+        for device in (response.get("data") or {}).get("devices") or []:
+            connection = (device or {}).get("chargingSessions") or {}
+            edges = connection.get("edges") or []
+            nodes = [edge["node"] for edge in edges if edge and edge.get("node")]
+            if nodes:
+                has_previous = bool(
+                    (connection.get("pageInfo") or {}).get("hasPreviousPage")
+                )
+                return nodes, has_previous
+        return [], False
+
+    @classmethod
+    def _flatten_charging_session(cls, node: dict) -> dict:
+        energy = node.get("energyAdded") or {}
+        cost = node.get("cost") or {}
+        minor_units = cost.get("amountAsMinorUnits")
+        return {
+            "start": node.get("start"),
+            "end": node.get("end"),
+            "energy_kwh": cls.to_float_or_none(energy.get("value")),
+            "cost": int(minor_units) / 100 if minor_units is not None else None,
+            "currency": (cost.get("currencyDetails") or {}).get("iso4217CurrencyCode"),
+            "type": node.get("type"),
+            "soc_change": cls.to_float_or_none(node.get("stateOfChargeChange")),
+            "soc_final": cls.to_float_or_none(node.get("stateOfChargeFinal")),
+        }
+
+    async def submit_gas_self_reading(
+        self, pdr: str, consumption_value: int, reading_date: date | None = None
+    ) -> None:
+        """Submit a gas meter self-reading (cubic metres) for *pdr*.
+
+        Raises ``OctopusEnergyITRequestError`` when Kraken rejects the reading
+        (for example ``KT-IT-6410`` invalid value, ``KT-IT-6411`` reading not
+        needed) and ``OctopusEnergyITConnectionError`` when it cannot be sent.
+        """
+        reading: dict = {"pdr": pdr, "consumptionValue": int(consumption_value)}
+        if reading_date is not None:
+            reading["readingDate"] = reading_date.isoformat()
+        response = await self._execute_graphql(
+            SUBMIT_GAS_SELF_READING_MUTATION, variables={"input": reading}
+        )
+        if not isinstance(response, dict):
+            raise OctopusEnergyITConnectionError("Gas reading could not be sent")
+        if errors := response.get("errors"):
+            first = errors[0] or {}
+            raise OctopusEnergyITRequestError(
+                (first.get("extensions") or {}).get("errorCode"),
+                first.get("message") or "Gas reading rejected",
+            )
+        result = (response.get("data") or {}).get("submitGasSelfReading") or {}
+        if not result.get("submitted"):
+            raise OctopusEnergyITRequestError(None, "Gas reading not accepted")
+
+    async def fetch_rate_limit_info(self) -> dict | None:
+        """Return the hourly points allowance of the logged-in user, if available."""
+        response = await self._execute_graphql(RATE_LIMIT_INFO_QUERY)
+        if not isinstance(response, dict) or response.get("errors"):
+            return None
+        info = (response.get("data") or {}).get("rateLimitInfo") or {}
+        result = dict(info.get("pointsAllowanceRateLimit") or {})
+        result["field_limits"] = [
+            edge["node"]
+            for edge in (info.get("fieldSpecificRateLimits") or {}).get("edges") or []
+            if edge and edge.get("node")
+        ]
+        return result
+
+    @staticmethod
+    def format_time_to_hh_mm(time_str: str | float) -> str:
+        """Normalise user-provided time values to HH:MM format.
+
+        Raises ``ValueError`` for values that are not a time of day.
+        """
+        if isinstance(time_str, bool) or not isinstance(time_str, (str, int, float)):
+            msg = f"Unsupported time value type: {type(time_str).__name__}"
+            raise ValueError(msg)  # noqa: TRY004 - ValueError is the documented contract
+
+        if isinstance(time_str, (int, float)):
+            if not 0 <= time_str <= 23:
+                msg = "Numeric hour values must be between 0 and 23"
+                raise ValueError(msg)
+            return f"{int(time_str):02d}:00"
+
+        stripped = time_str.strip()
+        if stripped.isdigit() and len(stripped) <= 2:
+            hour = int(stripped)
+            if not 0 <= hour <= 23:
+                msg = "Hour component must be between 0 and 23"
+                raise ValueError(msg)
+            return f"{hour:02d}:00"
+
+        for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p"):
+            try:
+                parsed = datetime.strptime(stripped, fmt)
+            except ValueError:
+                continue
+            return f"{parsed.hour:02d}:{parsed.minute:02d}"
+
+        msg = f"Could not parse time: '{time_str}'. Use HH:MM format (e.g. '05:00')"
+        raise ValueError(msg)

@@ -1,11 +1,16 @@
 """Config flow for Octopus Energy Italy integration."""
 
-import logging
+from __future__ import annotations
 
-import voluptuous as vol
+from collections.abc import Mapping
+import logging
+from typing import Any
+
 from homeassistant import config_entries
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+import voluptuous as vol
 
 from .const import (
     CONF_EMAIL,
@@ -22,35 +27,44 @@ from .const import (
     CONF_VAT_PCT,
     DOMAIN,
 )
-from .octopus_energy_it import OctopusEnergyIT
+from .octopus_energy_it import (
+    OctopusEnergyIT,
+    OctopusEnergyITAuthError,
+    OctopusEnergyITConnectionError,
+)
 from .pricing import PriceOptions
 
 _LOGGER = logging.getLogger(__name__)
+
+_CREDENTIALS_SCHEMA = vol.Schema(
+    {vol.Required(CONF_EMAIL): str, vol.Required(CONF_PASSWORD): str}
+)
 
 
 async def validate_credentials(
     hass: HomeAssistant, email: str, password: str
 ) -> tuple[bool, str | None, dict | None]:
-    """Validate the user credentials by attempting API login."""
-    octopus_api = OctopusEnergyIT(email, password)
+    """Validate the credentials; return ``(valid, error_key, first_account)``."""
+    octopus_api = OctopusEnergyIT(email, password, async_get_clientsession(hass))
     try:
-        login_success = await octopus_api.login()
-
-        if not login_success:
-            return False, "invalid_auth", None
-
-        # Get the first account if login is successful
+        await octopus_api.authenticate()
         accounts = await octopus_api.fetch_accounts_with_initial_data()
-
-        if not accounts:
-            return False, "no_accounts", None
-
-        # Return the complete first account data instead of just the number
-        account_data = accounts[0]
-        return True, None, account_data
+    except OctopusEnergyITAuthError:
+        return False, "invalid_auth", None
+    except OctopusEnergyITConnectionError:
+        return False, "cannot_connect", None
     except Exception:
         _LOGGER.exception("Unexpected error while validating credentials")
         return False, "unknown", None
+
+    if not accounts:
+        return False, "no_accounts", None
+    return True, None, accounts[0]
+
+
+def _unique_id(email: str) -> str:
+    """Return the config entry unique ID for an Octopus login."""
+    return email.strip().lower()
 
 
 class OctopusEnergyITConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -59,86 +73,107 @@ class OctopusEnergyITConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     @staticmethod
-    def async_get_options_flow(config_entry):
-        """Get the options flow for this handler."""
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> OctopusEnergyITOptionsFlow:
+        """Return the options flow (price and cost settings)."""
         return OctopusEnergyITOptionsFlow()
 
-    async def async_step_user(self, user_input: dict | None = None):
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
         """Handle the initial step."""
-        errors = {}
+        errors: dict[str, str] = {}
 
         if user_input is not None:
-            email = user_input[CONF_EMAIL]
-            password = user_input[CONF_PASSWORD]
+            email = user_input[CONF_EMAIL].strip()
+            await self.async_set_unique_id(_unique_id(email))
+            self._abort_if_unique_id_configured()
 
             valid, error, account_data = await validate_credentials(
-                self.hass, email, password
+                self.hass, email, user_input[CONF_PASSWORD]
             )
-
             if valid:
-                # Store the complete account data in user_input
-                user_input["account_data"] = account_data
                 return self.async_create_entry(
-                    title=f"Octopus Energy Italy ({email})", data=user_input
+                    title=f"Octopus Energy Italy ({email})",
+                    data={
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        "account_data": account_data,
+                    },
                 )
-
-            if error:
-                errors["base"] = error
+            errors["base"] = error or "unknown"
 
         return self.async_show_form(
-            step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_EMAIL): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
+            step_id="user", data_schema=_CREDENTIALS_SCHEMA, errors=errors
         )
 
-    async def async_step_reconfigure(self, user_input: dict | None = None):
-        """Handle reconfiguration of the integration."""
-        errors = {}
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> config_entries.ConfigFlowResult:
+        """Start reauthentication after the API rejected the stored credentials."""
+        return await self.async_step_reauth_confirm()
 
-        # Get the entry from the context
-        entry_id = self.context.get("entry_id")
-        if not entry_id:
-            return self.async_abort(reason="reconfigure_failed")
-        reconfigure_entry = self.hass.config_entries.async_get_entry(entry_id)
-        if reconfigure_entry is None:
-            return self.async_abort(reason="reconfigure_failed")
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Ask for the new password of the configured account."""
+        errors: dict[str, str] = {}
+        entry = self._get_reauth_entry()
+        email = entry.data[CONF_EMAIL]
 
         if user_input is not None:
-            email = user_input[CONF_EMAIL]
-            password = user_input[CONF_PASSWORD]
-
-            # Validate the new credentials
-            valid, error, account_data = await validate_credentials(
-                self.hass, email, password
+            valid, error, _account = await validate_credentials(
+                self.hass, email, user_input[CONF_PASSWORD]
             )
-
             if valid:
-                # Update the config entry with new credentials
-                new_data = {
-                    **reconfigure_entry.data,
-                    CONF_EMAIL: email,
-                    CONF_PASSWORD: password,
-                }
-                if account_data:
-                    new_data["account_data"] = account_data
-
                 return self.async_update_reload_and_abort(
-                    reconfigure_entry,
-                    data=new_data,
+                    entry,
+                    data={**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]},
+                    reason="reauth_successful",
+                )
+            errors["base"] = error or "unknown"
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            errors=errors,
+            description_placeholders={"email": email},
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Change the credentials of an existing entry."""
+        errors: dict[str, str] = {}
+        entry = self._get_reconfigure_entry()
+        current_email = entry.data.get(CONF_EMAIL, "")
+
+        if user_input is not None:
+            email = user_input[CONF_EMAIL].strip()
+            await self.async_set_unique_id(_unique_id(email))
+            # Entries created before unique IDs existed have none: allow them
+            # to switch login; otherwise the email must stay the same account.
+            if entry.unique_id is not None:
+                self._abort_if_unique_id_mismatch(reason="wrong_account")
+
+            valid, error, account_data = await validate_credentials(
+                self.hass, email, user_input[CONF_PASSWORD]
+            )
+            if valid:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data={
+                        **entry.data,
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        "account_data": account_data,
+                    },
                     title=f"Octopus Energy Italy ({email})",
                     reason="reconfigure_successful",
                 )
-
-            if error:
-                errors["base"] = error
-
-        # Pre-populate with current credentials
-        current_email = reconfigure_entry.data.get(CONF_EMAIL, "")
+            errors["base"] = error or "unknown"
 
         return self.async_show_form(
             step_id="reconfigure",
@@ -149,109 +184,91 @@ class OctopusEnergyITConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
-            description_placeholders={
-                "current_email": current_email,
-            },
+            description_placeholders={"current_email": current_email},
         )
 
 
-class OctopusEnergyITOptionsFlow(config_entries.OptionsFlow):
-    """Handle an options flow for Octopus Energy Italy."""
+def _number(step: float | str, unit: str) -> selector.NumberSelector:
+    """Return a box number selector; prices use step "any" (below 0.001)."""
+    return selector.NumberSelector(
+        selector.NumberSelectorConfig(
+            min=0,
+            max=100,
+            step=step,
+            unit_of_measurement=unit,
+            mode=selector.NumberSelectorMode.BOX,
+        )
+    )
 
-    async def async_step_init(self, user_input: dict | None = None):
-        """Choose what to change."""
-        return self.async_show_menu(step_id="init", menu_options=["pricing", "credentials"])
 
-    async def async_step_pricing(self, user_input: dict | None = None):
-        """Price components that the API does not expose (from the bill)."""
+class OctopusEnergyITOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Price and cost settings the API does not expose ("Prezzo e costi").
+
+    Credentials are changed with the reconfigure flow, which leaves these
+    options alone. Saving reloads the entry so the price sensor and the
+    statistics import use the new values.
+    """
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Open the price settings."""
+        return await self.async_step_pricing(user_input)
+
+    async def async_step_pricing(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Price components from the bill: band and PUN sensors, charges, VAT."""
         if user_input is not None:
-            return self.async_create_entry(
-                title="", data={**self.config_entry.options, **user_input}
-            )
+            options = {**self.config_entry.options, **user_input}
+            # An emptied optional selector is left out of user_input
+            if CONF_SELF_CONSUMPTION_ENTITY not in user_input:
+                options.pop(CONF_SELF_CONSUMPTION_ENTITY, None)
+            return self.async_create_entry(title="", data=options)
 
         current = PriceOptions.from_entry(self.config_entry)
         sensor = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
-
-        # NumberSelector refuses steps below 0.001, so prices take "any"
-        def number(step: float | str, unit: str) -> selector.NumberSelector:
-            return selector.NumberSelector(
-                selector.NumberSelectorConfig(
-                    min=0, max=100, step=step, unit_of_measurement=unit,
-                    mode=selector.NumberSelectorMode.BOX,
-                )
-            )
-
         return self.async_show_form(
             step_id="pricing",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_PUN_BAND_ENTITY, default=current.band_entity): sensor,
-                    vol.Required(CONF_PUN_F1_ENTITY, default=current.pun_entities["F1"]): sensor,
-                    vol.Required(CONF_PUN_F2_ENTITY, default=current.pun_entities["F2"]): sensor,
-                    vol.Required(CONF_PUN_F3_ENTITY, default=current.pun_entities["F3"]): sensor,
-                    vol.Required(CONF_LOSSES_PCT, default=current.losses_pct): number(0.1, "%"),
-                    vol.Required(CONF_NETWORK_EUR_KWH, default=current.network_eur_kwh): number("any", "€/kWh"),
-                    vol.Required(CONF_EXCISE_EUR_KWH, default=current.excise_eur_kwh): number("any", "€/kWh"),
-                    vol.Required(CONF_VAT_PCT, default=current.vat_pct): number(1, "%"),
-                    vol.Required(CONF_IMPORT_STATISTICS, default=current.import_statistics): bool,
+                    vol.Required(
+                        CONF_PUN_BAND_ENTITY, default=current.band_entity
+                    ): sensor,
+                    vol.Required(
+                        CONF_PUN_F1_ENTITY, default=current.pun_entities["F1"]
+                    ): sensor,
+                    vol.Required(
+                        CONF_PUN_F2_ENTITY, default=current.pun_entities["F2"]
+                    ): sensor,
+                    vol.Required(
+                        CONF_PUN_F3_ENTITY, default=current.pun_entities["F3"]
+                    ): sensor,
+                    vol.Required(CONF_LOSSES_PCT, default=current.losses_pct): _number(
+                        0.1, "%"
+                    ),
+                    vol.Required(
+                        CONF_NETWORK_EUR_KWH, default=current.network_eur_kwh
+                    ): _number("any", "€/kWh"),
+                    vol.Required(
+                        CONF_EXCISE_EUR_KWH, default=current.excise_eur_kwh
+                    ): _number("any", "€/kWh"),
+                    vol.Required(CONF_VAT_PCT, default=current.vat_pct): _number(
+                        1, "%"
+                    ),
+                    vol.Required(
+                        CONF_IMPORT_STATISTICS, default=current.import_statistics
+                    ): bool,
                     vol.Optional(
                         CONF_SELF_CONSUMPTION_ENTITY,
-                        description={"suggested_value": current.self_consumption_entity or None},
+                        description={
+                            "suggested_value": current.self_consumption_entity or None
+                        },
                     ): selector.EntitySelector(
-                        selector.EntitySelectorConfig(domain="sensor", device_class="energy")
+                        selector.EntitySelectorConfig(
+                            domain="sensor", device_class="energy"
+                        )
                     ),
                 }
             ),
-        )
-
-    async def async_step_credentials(self, user_input: dict | None = None):
-        """Update the e-mail and password."""
-        errors = {}
-
-        if user_input is not None:
-            email = user_input[CONF_EMAIL]
-            password = user_input[CONF_PASSWORD]
-
-            # Validate the new credentials
-            valid, error, account_data = await validate_credentials(
-                self.hass, email, password
-            )
-
-            if valid:
-                # Update the config entry with new credentials
-                new_data = {
-                    **self.config_entry.data,
-                    CONF_EMAIL: email,
-                    CONF_PASSWORD: password,
-                }
-                if account_data:
-                    new_data["account_data"] = account_data
-
-                # Update the entry
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    data=new_data,
-                    title=f"Octopus Energy Italy ({email})",
-                )
-
-                # Credentials live in data; keep the price options as they are
-                return self.async_create_entry(
-                    title="", data=dict(self.config_entry.options)
-                )
-
-            if error:
-                errors["base"] = error
-
-        # Pre-populate with current credentials
-        current_email = self.config_entry.data.get(CONF_EMAIL, "")
-
-        return self.async_show_form(
-            step_id="credentials",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_EMAIL, default=current_email): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
         )

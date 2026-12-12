@@ -1,15 +1,36 @@
-"""Import Octopus daily consumption and its cost as long-term statistics.
+"""Long-term statistics with the real reading dates.
 
-Octopus Italy publishes the smart meter's consumption once a day, one or two
-days late, split by ARERA band (F1/F2/F3). Each day is written as one hourly
-statistic at local midnight, so the Energy dashboard and statistics cards can
-compare it with the real-time meter (inverter, clamp) day by day:
+Meter readings reach the API days after the energy was used, so an entity
+state changes on the day of the poll, not of the consumption. To give the
+Energy dashboard the right days, the cumulative readings are imported as
+external statistics: the consumption between two readings is booked at the
+start of the period it belongs to (local midnight of the earlier reading).
 
-- ``octopus_energy_it:<account>_electricity_consumption``: kWh from the grid
-- ``octopus_energy_it:<account>_electricity_cost``: variable cost in €, i.e.
-  each band's kWh times the all-in price of that band (PUN monthly average of
-  the band for variable products, the band rate for fixed ones, plus charges,
-  excise and VAT from the options). The fixed annual charge is not included.
+Charging sessions of EVs and chargers are imported the same way, as hourly
+rows: smart and boost kWh, and an estimated Intelligent Octopus saving.
+
+Imports are incremental and idempotent: only periods after the last stored
+statistic are written, continuing from its ``sum``. Home Assistant updates,
+rather than duplicates, a statistic written again for the same start.
+
+Daily consumption by ARERA band
+-------------------------------
+When the "import statistics" price option is on (the default), the grid
+consumption and its cost come instead from the meter's daily intervals, which
+Octopus splits by band (F1/F2/F3), one or two days late. Each day is one row
+at local midnight, written to the same statistic IDs as above
+(``<account>_electricity_consumption`` and ``<account>_electricity_cost``),
+so the two sources never write the same series at once:
+
+- consumption: kWh from the grid;
+- cost: each band's kWh times the all-in price of that band (PUN monthly
+  average of the band for variable products, the band rate for fixed ones,
+  plus network charges, excise and VAT from the options). The fixed annual
+  charge is not included;
+- ``<account>_cost_<part>``: the same cost split into energia, spread, rete,
+  accise and iva (see ``pricing.COMPONENTS``);
+- ``<account>_solar_savings``: hourly self-consumption priced at the band of
+  each hour (holidays included).
 
 For past months the PUN band average comes from the recorder's long-term
 statistics of the PUN sensors (their value at the end of each month). Days
@@ -19,8 +40,14 @@ consumption series.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import itertools
 import logging
+import re
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -33,37 +60,398 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
-from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
-from homeassistant.util.unit_conversion import EnergyConverter
 
 from .const import DOMAIN, STATISTICS_BACKFILL_DAYS
 from .pricing import (
     BANDS,
     COMPONENTS,
     PriceOptions,
-    price_components,
     all_in_price,
     arera_band,
     energy_component,
+    price_components,
     product_rates,
     to_float,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+ELECTRICITY = "electricity_consumption"
+ELECTRICITY_COST = "electricity_cost"
+GAS = "gas_consumption"
+SMART_CHARGING = "smart_charging"
+BOOST_CHARGING = "boost_charging"
+SMART_CHARGING_SAVING = "smart_charging_saving"
+
+_NAMES = {
+    ELECTRICITY: "Octopus {account} electricity consumption",
+    ELECTRICITY_COST: "Octopus {account} electricity cost",
+    GAS: "Octopus {account} gas consumption",
+    SMART_CHARGING: "Octopus {account} smart charging",
+    BOOST_CHARGING: "Octopus {account} boost charging",
+    SMART_CHARGING_SAVING: "Octopus {account} estimated smart charging saving",
+}
+
+# Session types of SmartFlexChargingSession.type
+_SESSION_TYPES = {SMART_CHARGING: "SMART", BOOST_CHARGING: "BOOST"}
+
+_HOUR = timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class Cursor:
+    """Last stored statistic of a series: its start and cumulative sum."""
+
+    start: datetime | None = None
+    sum: float = 0.0
+
+
+def _object_id(value: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", value.lower()).strip("_")
+
+
+def statistic_id(account_number: str, kind: str) -> str:
+    """Return the external statistic ID, e.g. ``octopus_energy_it:a_1234_gas_consumption``."""
+    return f"{DOMAIN}:{_object_id(account_number)}_{kind}"
+
+
+def device_series(account_number: str, device_id: str) -> str:
+    """Return the series prefix of a device, used in place of an account number."""
+    return f"{_object_id(account_number)}_{_object_id(device_id)}"
+
+
+def _floor_hour(moment: datetime) -> datetime:
+    return moment.replace(minute=0, second=0, microsecond=0)
+
+
+def session_hours(
+    sessions: Iterable[dict[str, Any]],
+    session_type: str,
+    after: datetime | None,
+    *,
+    now: datetime | None = None,
+) -> dict[datetime, float]:
+    """Spread the kWh of finished sessions over the UTC hours they lasted.
+
+    Only sessions of *session_type* that ended (and are not already stored,
+    i.e. whose last hour is after *after*) count. Each session's energy is
+    split in proportion to its overlap with every hour. The share of a new
+    session that falls on or before *after* (already written) moves to the
+    first free hour, so no energy is lost.
+    """
+    now = now or dt_util.utcnow()
+    hours: dict[datetime, float] = defaultdict(float)
+    for session in sessions:
+        if session.get("type") != session_type:
+            continue
+        start = dt_util.parse_datetime(session.get("start") or "")
+        end = dt_util.parse_datetime(session.get("end") or "")
+        energy = session.get("energy_kwh")
+        if start is None or end is None or energy is None or end > now:
+            continue
+        start, end = dt_util.as_utc(start), dt_util.as_utc(end)
+        last_hour = _floor_hour(max(start, end - timedelta(microseconds=1)))
+        if after is not None and last_hour <= after:
+            continue  # imported on an earlier run
+        first_free = after + _HOUR if after is not None else None
+        duration = (end - start).total_seconds()
+        hour = _floor_hour(start)
+        while hour <= last_hour:
+            if duration > 0:
+                overlap = min(end, hour + _HOUR) - max(start, hour)
+                share = float(energy) * overlap.total_seconds() / duration
+            else:
+                share = float(energy)
+            target = max(hour, first_free) if first_free is not None else hour
+            hours[target] += share
+            hour += _HOUR
+    return dict(hours)
+
+
+def hourly_rows(
+    hours: dict[datetime, float], cursor: Cursor, *, multiplier: float = 1.0
+) -> tuple[list[dict[str, Any]], Cursor]:
+    """Turn per-hour amounts into cumulative statistic rows after *cursor*."""
+    rows: list[dict[str, Any]] = []
+    running = cursor.sum
+    for hour in sorted(hours):
+        if cursor.start is not None and hour <= cursor.start:
+            continue
+        running += hours[hour] * multiplier
+        rows.append({"start": hour, "sum": round(running, 4)})
+    last_start = rows[-1]["start"] if rows else cursor.start
+    return rows, Cursor(last_start, running)
+
+
+def period_rows(
+    points: Iterable[tuple[datetime, float]],
+    cursor: Cursor,
+    *,
+    multiplier: float = 1.0,
+) -> tuple[list[dict[str, Any]], Cursor]:
+    """Turn cumulative readings into statistic rows after *cursor*.
+
+    *points* are ``(read_at, register_value)`` pairs. Each consecutive pair
+    yields one row booked at the local start of day of the earlier reading,
+    with ``sum`` continuing from the cursor. A register that goes backwards
+    (meter replaced or reset) contributes zero. *multiplier* converts the
+    consumption, e.g. into a cost.
+    """
+    ordered = sorted(points, key=lambda point: point[0])
+    rows: list[dict[str, Any]] = []
+    running = cursor.sum
+    for (prev_at, prev_value), (_at, value) in itertools.pairwise(ordered):
+        start = dt_util.as_utc(dt_util.start_of_local_day(dt_util.as_local(prev_at)))
+        if cursor.start is not None and start <= cursor.start:
+            continue
+        running += max(0.0, value - prev_value) * multiplier
+        # The state is the meter register for consumption, the total for cost.
+        state = value if multiplier == 1.0 else round(running, 4)
+        row = {"start": start, "sum": round(running, 4), "state": state}
+        if rows and rows[-1]["start"] == start:
+            rows[-1] = row  # several readings on one day: one daily row
+        else:
+            rows.append(row)
+    last_start = rows[-1]["start"] if rows else cursor.start
+    return rows, Cursor(last_start, running)
+
+
+def readings_to_points(
+    readings: Iterable[dict[str, Any]], *, date_key: str
+) -> list[tuple[datetime, float]]:
+    """Return ``(read_at, value)`` pairs from processed reading dicts."""
+    points = []
+    for reading in readings:
+        raw_date, value = reading.get(date_key), reading.get("value")
+        if not isinstance(raw_date, str) or value is None:
+            continue
+        if "T" in raw_date:
+            read_at = dt_util.parse_datetime(raw_date)
+        else:  # date only (gas readings): local midnight of that day
+            parsed_date = dt_util.parse_date(raw_date)
+            read_at = dt_util.start_of_local_day(parsed_date) if parsed_date else None
+        if read_at is None:
+            continue
+        points.append((dt_util.as_utc(read_at), float(value)))
+    return points
+
+
+class StatisticsImporter:
+    """Import the statistics of one config entry, remembering each cursor."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Start with no cached cursors; they are read from the recorder once."""
+        self._hass = hass
+        self._cursors: dict[str, Cursor] = {}
+
+    async def _cursor(self, stat_id: str) -> Cursor:
+        if (cursor := self._cursors.get(stat_id)) is not None:
+            return cursor
+        last = await get_instance(self._hass).async_add_executor_job(
+            get_last_statistics, self._hass, 1, stat_id, True, {"sum"}
+        )
+        rows = (last or {}).get(stat_id) or []
+        cursor = Cursor()
+        if rows:
+            row = rows[0]
+            cursor = Cursor(dt_util.utc_from_timestamp(row["start"]), row["sum"] or 0.0)
+        self._cursors[stat_id] = cursor
+        return cursor
+
+    async def async_import(
+        self,
+        account_number: str,
+        kind: str,
+        points: list[tuple[datetime, float]],
+        *,
+        unit: str,
+        unit_class: str | None,
+        multiplier: float = 1.0,
+    ) -> int:
+        """Import new rows of one series; return how many were written."""
+        stat_id = statistic_id(account_number, kind)
+        rows, cursor = period_rows(
+            points, await self._cursor(stat_id), multiplier=multiplier
+        )
+        return self._write(
+            stat_id,
+            _NAMES[kind].format(account=account_number),
+            rows,
+            cursor,
+            unit=unit,
+            unit_class=unit_class,
+        )
+
+    def _write(
+        self,
+        stat_id: str,
+        name: str,
+        rows: list[dict[str, Any]],
+        cursor: Cursor,
+        *,
+        unit: str,
+        unit_class: str | None,
+    ) -> int:
+        if not rows:
+            return 0
+        metadata = StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name=name,
+            source=DOMAIN,
+            statistic_id=stat_id,
+            unit_class=unit_class,
+            unit_of_measurement=unit,
+        )
+        async_add_external_statistics(
+            self._hass, metadata, [StatisticData(**row) for row in rows]
+        )
+        self._cursors[stat_id] = cursor
+        _LOGGER.debug("Imported %d rows into %s", len(rows), stat_id)
+        return len(rows)
+
+    async def async_import_charging(
+        self,
+        account_number: str,
+        device: dict[str, Any],
+        *,
+        price: float | None,
+        discount: float,
+    ) -> None:
+        """Import smart and boost kWh of a device and the estimated saving.
+
+        The saving is smart kWh x energy price x *discount* (a fraction): an
+        estimate, since Octopus bills the lower of the device and meter kWh.
+        It needs a single-rate *price*; no saving is imported without one.
+        """
+        sessions = device.get("chargingSessions") or []
+        if not sessions:
+            return
+        series = device_series(account_number, device["id"])
+        label = device.get("name") or account_number
+        for kind, session_type in _SESSION_TYPES.items():
+            stat_id = statistic_id(series, kind)
+            cursor = await self._cursor(stat_id)
+            rows, cursor = hourly_rows(
+                session_hours(sessions, session_type, cursor.start), cursor
+            )
+            self._write(
+                stat_id,
+                _NAMES[kind].format(account=label),
+                rows,
+                cursor,
+                unit="kWh",
+                unit_class="energy",
+            )
+
+        if price is None or discount <= 0:
+            return
+        stat_id = statistic_id(series, SMART_CHARGING_SAVING)
+        cursor = await self._cursor(stat_id)
+        rows, cursor = hourly_rows(
+            session_hours(sessions, "SMART", cursor.start),
+            cursor,
+            multiplier=price * discount,
+        )
+        self._write(
+            stat_id,
+            _NAMES[SMART_CHARGING_SAVING].format(account=label),
+            rows,
+            cursor,
+            unit=self._hass.config.currency,
+            unit_class=None,
+        )
+
+    async def async_import_account(
+        self,
+        account_number: str,
+        account: dict[str, Any],
+        *,
+        smart_charging_discount: float = 0.0,
+        daily_by_band: bool = False,
+    ) -> None:
+        """Import the electricity, gas and charging statistics of an account.
+
+        *smart_charging_discount* is the Intelligent Octopus discount as a
+        fraction (0.3 for 30 %). With *daily_by_band* the electricity
+        consumption and cost series are left to ``async_import_statistics``
+        (daily intervals split by band), which writes the same statistic IDs.
+        """
+        electricity = readings_to_points(
+            account.get("electricity_readings") or [], date_key="readAt"
+        )
+        if electricity and not daily_by_band:
+            await self.async_import(
+                account_number,
+                ELECTRICITY,
+                electricity,
+                unit="kWh",
+                unit_class="energy",
+            )
+            price = _flat_electricity_price(account)
+            if price is not None:
+                await self.async_import(
+                    account_number,
+                    ELECTRICITY_COST,
+                    electricity,
+                    unit=self._hass.config.currency,
+                    unit_class=None,
+                    multiplier=price,
+                )
+
+        gas = readings_to_points(
+            account.get("gas_readings") or [], date_key="readingDate"
+        )
+        if gas:
+            await self.async_import(
+                account_number, GAS, gas, unit="m³", unit_class="volume"
+            )
+
+        price = _flat_electricity_price(account)
+        for device in account.get("devices") or []:
+            if isinstance(device, dict) and device.get("id"):
+                await self.async_import_charging(
+                    account_number,
+                    device,
+                    price=price,
+                    discount=smart_charging_discount,
+                )
+
+
+def _flat_electricity_price(account: dict[str, Any]) -> float | None:
+    """Return the €/kWh price of a single-rate tariff, else None.
+
+    Daily readings cannot be split by time band, so no cost is imported for
+    time-of-use (F1/F2/F3) tariffs rather than an inaccurate one.
+    """
+    product = account.get("current_electricity_product") or {}
+    if product.get("isTimeOfUse"):
+        return None
+    price = account.get("electricity_consumption_charge")
+    try:
+        return float(price) if price is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Daily consumption by ARERA band, its cost, cost split and solar savings
+# ---------------------------------------------------------------------------
+
 
 def statistic_ids(account_number: str) -> tuple[str, str]:
-    """External statistic ids for an account (lowercase, [a-z0-9_] only)."""
-    slug = "".join(c if c.isalnum() else "_" for c in account_number.lower())
+    """Consumption and cost statistic IDs of an account (shared with above)."""
     return (
-        f"{DOMAIN}:{slug}_electricity_consumption",
-        f"{DOMAIN}:{slug}_electricity_cost",
+        statistic_id(account_number, ELECTRICITY),
+        statistic_id(account_number, ELECTRICITY_COST),
     )
 
 
-async def _last_stat(hass: HomeAssistant, statistic_id: str) -> tuple[datetime | None, float]:
+async def _last_stat(
+    hass: HomeAssistant, statistic_id: str
+) -> tuple[datetime | None, float]:
     """Start and running sum of the newest row of a statistic."""
     last = await get_instance(hass).async_add_executor_job(
         get_last_statistics, hass, 1, statistic_id, True, {"sum"}
@@ -71,7 +459,9 @@ async def _last_stat(hass: HomeAssistant, statistic_id: str) -> tuple[datetime |
     rows = last.get(statistic_id) or []
     if not rows:
         return None, 0.0
-    return dt_util.utc_from_timestamp(rows[0]["start"]), float(rows[0].get("sum") or 0.0)
+    return dt_util.utc_from_timestamp(rows[0]["start"]), float(
+        rows[0].get("sum") or 0.0
+    )
 
 
 async def _pun_by_month(
@@ -117,14 +507,12 @@ async def _pun_by_month(
 
 def component_id(account_number: str, key: str) -> str:
     """External statistic id of one part of the cost (see pricing.COMPONENTS)."""
-    slug = "".join(c if c.isalnum() else "_" for c in account_number.lower())
-    return f"{DOMAIN}:{slug}_cost_{key}"
+    return statistic_id(account_number, f"cost_{key}")
 
 
 def solar_savings_id(account_number: str) -> str:
     """External statistic id of the money saved by solar self-consumption."""
-    slug = "".join(c if c.isalnum() else "_" for c in account_number.lower())
-    return f"{DOMAIN}:{slug}_solar_savings"
+    return statistic_id(account_number, "solar_savings")
 
 
 async def async_import_solar_savings(
@@ -149,7 +537,9 @@ async def async_import_solar_savings(
     start = (
         last_start + timedelta(hours=1)
         if last_start
-        else dt_util.start_of_local_day(now.date() - timedelta(days=STATISTICS_BACKFILL_DAYS))
+        else dt_util.start_of_local_day(
+            now.date() - timedelta(days=STATISTICS_BACKFILL_DAYS)
+        )
     )
     if start >= end:
         return 0
@@ -173,7 +563,12 @@ async def async_import_solar_savings(
         kwh = max(float(r["change"]), 0.0)  # a reset can show up as negative
         band = arera_band(when)
         price = all_in_price(
-            energy_component(rates, band, pun.get((when.year, when.month), {}).get(band), options.losses_pct),
+            energy_component(
+                rates,
+                band,
+                pun.get((when.year, when.month), {}).get(band),
+                options.losses_pct,
+            ),
             options,
         )
         if price is None:
@@ -182,7 +577,9 @@ async def async_import_solar_savings(
             continue  # before the first priced hour: the series starts later
         saved = kwh * price
         running += saved
-        rows.append(StatisticData(start=when, state=round(saved, 4), sum=round(running, 4)))
+        rows.append(
+            StatisticData(start=when, state=round(saved, 4), sum=round(running, 4))
+        )
     if not rows:
         return 0
     async_add_external_statistics(
@@ -226,7 +623,9 @@ async def async_month_summary(
         {"change"},
     )
     cost_rows = [r for r in stats.get(cost_id) or [] if r.get("change") is not None]
-    kwh_rows = [r for r in stats.get(consumption_id) or [] if r.get("change") is not None]
+    kwh_rows = [
+        r for r in stats.get(consumption_id) or [] if r.get("change") is not None
+    ]
     if not cost_rows:
         return None
 
@@ -234,7 +633,9 @@ async def async_month_summary(
         (month_start.replace(day=28) + timedelta(days=4)).replace(day=1) - month_start
     ).days
     days = len(cost_rows)
-    last_day = dt_util.as_local(dt_util.utc_from_timestamp(cost_rows[-1]["start"])).date()
+    last_day = dt_util.as_local(
+        dt_util.utc_from_timestamp(cost_rows[-1]["start"])
+    ).date()
     energy_cost = sum(r["change"] for r in cost_rows)
     kwh = sum(r["change"] for r in kwh_rows)
 
@@ -256,6 +657,41 @@ async def async_month_summary(
         "average_per_day": round(energy_cost / days + fixed_per_day, 2),
         "average_kwh_per_day": round(kwh / days, 1) if days else None,
     }
+
+
+def _day_bands(day: dict) -> dict[str, float]:
+    """KWh of each band of a day; all in F1 when the API gives no split."""
+    return day["bands"] or {"F1": day["total"]}
+
+
+def _day_cost(
+    day: dict, rates: dict, month_pun: dict[str, float], options: PriceOptions
+) -> float | None:
+    """All-in cost of a day, or None if a band has no price (PUN unknown)."""
+    cost = 0.0
+    for band, kwh in _day_bands(day).items():
+        price = all_in_price(
+            energy_component(rates, band, month_pun.get(band), options.losses_pct),
+            options,
+        )
+        if price is None:
+            return None
+        cost += kwh * price
+    return cost
+
+
+def _day_cost_parts(
+    day: dict, rates: dict, month_pun: dict[str, float], options: PriceOptions
+) -> dict[str, float] | None:
+    """Cost of a day split into pricing.COMPONENTS, or None if not priced."""
+    totals = dict.fromkeys(COMPONENTS, 0.0)
+    for band, kwh in _day_bands(day).items():
+        per_kwh = price_components(rates, band, month_pun.get(band), options)
+        if per_kwh is None:
+            return None
+        for key in COMPONENTS:
+            totals[key] += kwh * per_kwh[key]
+    return totals
 
 
 async def async_import_statistics(
@@ -284,7 +720,9 @@ async def async_import_statistics(
     backfill_day = today - timedelta(days=STATISTICS_BACKFILL_DAYS)
 
     def _next_day(last: datetime | None) -> date:
-        return dt_util.as_local(last).date() + timedelta(days=1) if last else backfill_day
+        return (
+            dt_util.as_local(last).date() + timedelta(days=1) if last else backfill_day
+        )
 
     # The cost series can lag behind (PUN not known yet), so fetch from the
     # oldest of them and skip what each series already has
@@ -299,13 +737,17 @@ async def async_import_statistics(
     days = await api.fetch_daily_consumption_by_band(
         property_id, pod, start_day.isoformat(), today.isoformat()
     )
-    days = [d for d in days if d["start"].date() >= start_day and d["end"].date() <= today]
+    days = [
+        d for d in days if d["start"].date() >= start_day and d["end"].date() <= today
+    ]
     if not days:
         return 0
 
     rates = product_rates(account_data.get("current_electricity_product"))
     pun = (
-        await _pun_by_month(hass, options, {(d["start"].year, d["start"].month) for d in days})
+        await _pun_by_month(
+            hass, options, {(d["start"].year, d["start"].month) for d in days}
+        )
         if rates.get("variable")
         else {}
     )
@@ -325,15 +767,9 @@ async def async_import_statistics(
 
         # Parts of the cost, each with its own running sum
         if parts_ok:
-            month_pun = pun.get((start.year, start.month), {})
-            totals = dict.fromkeys(COMPONENTS, 0.0)
-            for band, kwh in (day["bands"] or {"F1": day["total"]}).items():
-                per_kwh = price_components(rates, band, month_pun.get(band), options)
-                if per_kwh is None:
-                    totals = None
-                    break
-                for key in COMPONENTS:
-                    totals[key] += kwh * per_kwh[key]
+            totals = _day_cost_parts(
+                day, rates, pun.get((start.year, start.month), {}), options
+            )
             for key in COMPONENTS:
                 last = part_last[key][0]
                 if last and start <= last:
@@ -344,23 +780,16 @@ async def async_import_statistics(
                     continue
                 part_sums[key] += totals[key]
                 part_rows[key].append(
-                    StatisticData(start=start, state=round(totals[key], 4), sum=round(part_sums[key], 4))
+                    StatisticData(
+                        start=start,
+                        state=round(totals[key], 4),
+                        sum=round(part_sums[key], 4),
+                    )
                 )
 
         if not rates or (cost_last_start and start <= cost_last_start):
             continue
-        month_pun = pun.get((start.year, start.month), {})
-        bands = day["bands"] or {"F1": day["total"]}
-        cost = 0.0
-        for band, kwh in bands.items():
-            price = all_in_price(
-                energy_component(rates, band, month_pun.get(band), options.losses_pct),
-                options,
-            )
-            if price is None:
-                cost = None
-                break
-            cost += kwh * price
+        cost = _day_cost(day, rates, pun.get((start.year, start.month), {}), options)
         if cost is None:
             if cost_rows or cost_last_start:
                 # A gap in the middle would make the running sum wrong: stop
@@ -369,10 +798,17 @@ async def async_import_statistics(
             # Before the first priced day: the series simply starts later
             continue
         cost_sum += cost
-        cost_rows.append(StatisticData(start=start, state=round(cost, 4), sum=round(cost_sum, 4)))
+        cost_rows.append(
+            StatisticData(start=start, state=round(cost, 4), sum=round(cost_sum, 4))
+        )
 
-    names = {"energia": "energia (PUN e perdite)", "spread": "spread Octopus", "rete": "oneri di rete",
-             "accise": "accise", "iva": "IVA"}
+    names = {
+        "energia": "energia (PUN e perdite)",
+        "spread": "spread Octopus",
+        "rete": "oneri di rete",
+        "accise": "accise",
+        "iva": "IVA",
+    }
     for key, rows in part_rows.items():
         if rows:
             async_add_external_statistics(
@@ -397,8 +833,8 @@ async def async_import_statistics(
                 source=DOMAIN,
                 statistic_id=consumption_id,
                 name=f"Octopus {account_number} consumo rete",
-                unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-                unit_class=EnergyConverter.UNIT_CLASS,
+                unit_of_measurement="kWh",
+                unit_class="energy",
                 has_sum=True,
                 mean_type=StatisticMeanType.NONE,
             ),

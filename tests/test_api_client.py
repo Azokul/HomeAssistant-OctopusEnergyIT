@@ -5,9 +5,9 @@ All HomeAssistant dependencies are mocked so these tests can run without
 a Home Assistant installation.
 """
 
+from datetime import UTC, datetime
 import sys
 import types
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,21 +29,6 @@ _ha_exceptions.ConfigEntryNotReady = ConfigEntryNotReady
 _ha = types.ModuleType("homeassistant")
 sys.modules.setdefault("homeassistant", _ha)
 sys.modules.setdefault("homeassistant.exceptions", _ha_exceptions)
-
-# python_graphql_client stub (replaced per-test via patch)
-_graphql_mod = types.ModuleType("python_graphql_client")
-
-
-class _StubGraphqlClient:
-    def __init__(self, endpoint, headers=None):
-        pass
-
-    async def execute_async(self, query, variables=None):
-        return {}
-
-
-_graphql_mod.GraphqlClient = _StubGraphqlClient
-sys.modules.setdefault("python_graphql_client", _graphql_mod)
 
 # Import the module under test using importlib to handle the relative imports
 import importlib
@@ -69,6 +54,7 @@ _spec.loader.exec_module(_mod)
 
 OctopusEnergyIT = _mod.OctopusEnergyIT
 TokenManager = _mod.TokenManager
+_GraphQLClient = _mod._GraphQLClient
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -319,7 +305,7 @@ class TestLogin:
         async def _mock_execute(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return None  # non-dict triggers continue path
+            # non-dict triggers continue path
 
         with (
             patch.object(api, "_execute_graphql", new=_mock_execute),
@@ -329,6 +315,392 @@ class TestLogin:
 
         assert result is False
         assert call_count == 5
+
+
+# ---------------------------------------------------------------------------
+# Refresh token and typed authentication errors
+# ---------------------------------------------------------------------------
+
+_REFRESH_EXP = int(datetime(2099, 6, 1, tzinfo=UTC).timestamp())
+
+
+def _login_response_with_refresh(token=_VALID_TOKEN, refresh="refresh-1"):
+    response = _success_login_response(token)
+    response["data"]["obtainKrakenToken"].update(
+        {"refreshToken": refresh, "refreshExpiresIn": _REFRESH_EXP}
+    )
+    return response
+
+
+class TestRefreshToken:
+    def test_refresh_token_expired_is_not_returned(self):
+        tm = TokenManager()
+        tm.set_refresh_token("r", datetime(2000, 1, 1, tzinfo=UTC).timestamp())
+        assert tm.refresh_token is None
+
+    def test_clear_keeps_refresh_token(self):
+        tm = TokenManager()
+        tm.set_token("abc", expiry=_FUTURE_EXP)
+        tm.set_refresh_token("r", _REFRESH_EXP)
+        tm.clear()
+        assert tm.refresh_token == "r"
+
+    async def test_password_login_stores_refresh_token(self):
+        api = _make_api()
+        with patch.object(
+            api,
+            "_execute_graphql",
+            new=AsyncMock(return_value=_login_response_with_refresh()),
+        ):
+            assert await api.login() is True
+
+        assert api._token_manager.refresh_token == "refresh-1"
+
+    async def test_login_prefers_refresh_token_over_password(self):
+        api = _make_api()
+        api._token_manager.set_refresh_token("refresh-1", _REFRESH_EXP)
+        execute = AsyncMock(return_value=_login_response_with_refresh(refresh="r2"))
+
+        with patch.object(api, "_execute_graphql", new=execute):
+            assert await api.login() is True
+
+        execute.assert_awaited_once()
+        assert execute.await_args.args[0] == _mod.REFRESH_TOKEN_MUTATION
+        assert execute.await_args.kwargs["variables"] == {"refreshToken": "refresh-1"}
+        assert "s3cr3t" not in str(execute.await_args)
+        assert api._token_manager.refresh_token == "r2"
+
+    async def test_rejected_refresh_token_falls_back_to_password(self):
+        api = _make_api()
+        api._token_manager.set_refresh_token("stale", _REFRESH_EXP)
+        execute = AsyncMock(
+            side_effect=[_error_response("KT-CT-1135"), _login_response_with_refresh()]
+        )
+
+        with patch.object(api, "_execute_graphql", new=execute):
+            assert await api.login() is True
+
+        assert execute.await_args_list[1].kwargs["query"] == _mod.LOGIN_MUTATION
+        assert api._token_manager.refresh_token == "refresh-1"
+
+    def test_mask_token_response_masks_refresh_token(self):
+        masked = OctopusEnergyIT._mask_token_response(
+            _login_response_with_refresh(refresh="supersecretrefresh")
+        )
+        assert "supersecretrefresh" not in str(masked)
+
+
+class TestAuthenticate:
+    async def test_invalid_credentials_raise_auth_error(self):
+        api = _make_api()
+        with (
+            patch.object(
+                api,
+                "_execute_graphql",
+                new=AsyncMock(return_value=_error_response("KT-CT-1138")),
+            ),
+            pytest.raises(_mod.OctopusEnergyITAuthError),
+        ):
+            await api.authenticate()
+        assert api.auth_failed is True
+
+    async def test_network_failure_raises_connection_error(self):
+        api = _make_api()
+        with (
+            patch.object(api, "_execute_graphql", new=AsyncMock(return_value=None)),
+            patch("asyncio.sleep", new=AsyncMock()),
+            pytest.raises(_mod.OctopusEnergyITConnectionError),
+        ):
+            await api.authenticate()
+        assert api.auth_failed is False
+
+    async def test_success_clears_previous_auth_failure(self):
+        api = _make_api()
+        api.auth_failed = True
+        with patch.object(
+            api,
+            "_execute_graphql",
+            new=AsyncMock(return_value=_success_login_response()),
+        ):
+            await api.authenticate()
+        assert api.auth_failed is False
+
+
+# ---------------------------------------------------------------------------
+# _GraphQLClient — the aiohttp-backed replacement for python-graphql-client
+# (regression coverage for issue #23)
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self, content_type="application/json"):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise _mod.aiohttp.ClientResponseError(status=self.status)
+
+
+class _FakeSession:
+    """Records the POST call and returns a canned JSON payload."""
+
+    def __init__(self, payload, recorder, status=200):
+        self._payload = payload
+        self._recorder = recorder
+        self._status = status
+        self.closed_by_client = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed_by_client = True
+        return False
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self._recorder.update(url=url, json=json, headers=headers, timeout=timeout)
+        return _FakeResponse(self._payload, self._status)
+
+
+class TestGraphQLClientSessionHandling:
+    """Shared-session, timeout and HTTP status handling (issues #22 and #25)."""
+
+    async def test_uses_injected_session_without_creating_one(self):
+        rec = {}
+        shared = _FakeSession({"data": {"ok": 1}}, rec)
+        client = _GraphQLClient("https://api.example/graphql/", session=shared)
+        with patch.object(
+            _mod.aiohttp, "ClientSession", side_effect=AssertionError("new session")
+        ):
+            result = await client.execute_async("query { ok }")
+
+        assert result == {"data": {"ok": 1}}
+        # The shared session belongs to Home Assistant and must stay open.
+        assert shared.closed_by_client is False
+
+    async def test_request_has_a_total_timeout(self):
+        rec = {}
+        client = _GraphQLClient(
+            "https://api.example/graphql/",
+            session=_FakeSession({"data": {}}, rec),
+            timeout=12,
+        )
+        await client.execute_async("query { ok }")
+
+        assert rec["timeout"].total == 12
+
+    async def test_http_error_with_graphql_errors_payload_is_returned(self):
+        payload = {"errors": [{"message": "bad", "extensions": {"errorCode": "X"}}]}
+        client = _GraphQLClient(
+            "https://api.example/graphql/",
+            session=_FakeSession(payload, {}, status=400),
+        )
+
+        assert await client.execute_async("query { ok }") == payload
+
+    async def test_http_error_without_json_raises_client_error(self):
+        client = _GraphQLClient(
+            "https://api.example/graphql/",
+            session=_FakeSession(ValueError("not json"), {}, status=502),
+        )
+
+        with pytest.raises(_mod.aiohttp.ClientResponseError):
+            await client.execute_async("query { ok }")
+
+    async def test_api_client_passes_its_session_to_graphql_client(self):
+        shared = object()
+        api = OctopusEnergyIT("a@example.com", "pw", session=shared)
+
+        assert api._get_graphql_client(use_auth=False)._session is shared
+
+
+class TestExecuteGraphqlTransportRetry:
+    async def test_transient_transport_error_is_retried_once(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        mock_client = MagicMock()
+        mock_client.execute_async = AsyncMock(
+            side_effect=[
+                _mod.aiohttp.ClientConnectionError("DNS timeout"),
+                {"data": {"ok": 1}},
+            ]
+        )
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=mock_client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()) as sleep,
+        ):
+            result = await api._execute_graphql("query { ok }")
+
+        assert result == {"data": {"ok": 1}}
+        assert mock_client.execute_async.await_count == 2
+        sleep.assert_awaited_once_with(_mod.TRANSPORT_RETRY_DELAY)
+
+    async def test_persistent_transport_error_returns_none(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        mock_client = MagicMock()
+        mock_client.execute_async = AsyncMock(side_effect=TimeoutError())
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=mock_client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()),
+        ):
+            result = await api._execute_graphql("query { ok }")
+
+        assert result is None
+        assert mock_client.execute_async.await_count == _mod.TRANSPORT_ATTEMPTS
+
+    async def test_non_transport_error_is_not_retried(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        mock_client = MagicMock()
+        mock_client.execute_async = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with patch.object(api, "_get_graphql_client", return_value=mock_client):
+            result = await api._execute_graphql("query { ok }")
+
+        assert result is None
+        assert mock_client.execute_async.await_count == 1
+
+
+class TestHttpRefusal:
+    """A plain HTTP 4xx (e.g. 403 from the load balancer) is not retried."""
+
+    @staticmethod
+    def _refusing_client(status=403):
+        client = MagicMock()
+        client.execute_async = AsyncMock(
+            side_effect=_mod.aiohttp.ClientResponseError(status=status)
+        )
+        return client
+
+    async def test_refused_request_is_not_retried(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        client = self._refusing_client()
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api._execute_graphql("query { ok }") is None
+
+        assert client.execute_async.await_count == 1
+        assert api._last_http_error == 403
+
+    async def test_too_many_requests_is_retried(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        client = self._refusing_client(status=429)
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()),
+        ):
+            assert await api._execute_graphql("query { ok }") is None
+
+        assert client.execute_async.await_count == _mod.TRANSPORT_ATTEMPTS
+        assert api._last_http_error is None
+
+    async def test_refused_login_stops_and_cools_down(self):
+        api = _make_api()
+        client = self._refusing_client()
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()),
+        ):
+            assert await api.login() is False
+            # Within the cooldown the API is not contacted again.
+            assert await api.login() is False
+
+        assert client.execute_async.await_count == 1
+
+    async def test_login_retried_after_cooldown(self):
+        api = _make_api()
+        client = self._refusing_client()
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()),
+        ):
+            await api.login()
+            api._login_blocked_until = 0.0
+            await api.login()
+
+        assert client.execute_async.await_count == 2
+
+    async def test_refused_refresh_keeps_token_and_skips_password(self):
+        api = _make_api()
+        api._token_manager.set_refresh_token("refresh-1", _REFRESH_EXP)
+        client = self._refusing_client()
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api.login() is False
+
+        assert client.execute_async.await_count == 1
+        assert api._token_manager.refresh_token == "refresh-1"
+
+
+class TestGraphQLClient:
+    async def test_execute_async_posts_query_and_parses_json(self):
+        rec = {}
+        client = _GraphQLClient(
+            "https://api.example/graphql/", headers={"Authorization": "tok"}
+        )
+        with patch.object(
+            _mod.aiohttp,
+            "ClientSession",
+            return_value=_FakeSession({"data": {"ok": 1}}, rec),
+        ):
+            result = await client.execute_async(
+                "query { ok }", variables={"accountNumber": "A-1"}
+            )
+
+        assert result == {"data": {"ok": 1}}
+        assert rec["url"] == "https://api.example/graphql/"
+        assert rec["json"] == {
+            "query": "query { ok }",
+            "variables": {"accountNumber": "A-1"},
+        }
+        assert rec["headers"]["Authorization"] == "tok"
+
+    async def test_execute_async_omits_empty_variables(self):
+        """Empty variables are omitted, matching python-graphql-client behaviour."""
+        rec = {}
+        client = _GraphQLClient("https://api.example/graphql/")
+        with patch.object(
+            _mod.aiohttp,
+            "ClientSession",
+            return_value=_FakeSession({"data": {}}, rec),
+        ):
+            await client.execute_async("query { ping }", variables={})
+
+        assert rec["json"] == {"query": "query { ping }"}
+
+    async def test_execute_async_merges_per_request_headers(self):
+        rec = {}
+        client = _GraphQLClient(
+            "https://api.example/graphql/", headers={"Authorization": "tok"}
+        )
+        with patch.object(
+            _mod.aiohttp,
+            "ClientSession",
+            return_value=_FakeSession({"data": {}}, rec),
+        ):
+            await client.execute_async("query { ok }", headers={"X-Extra": "1"})
+
+        assert rec["headers"] == {"Authorization": "tok", "X-Extra": "1"}
 
 
 # ---------------------------------------------------------------------------
@@ -342,9 +714,7 @@ class TestExecuteGraphql:
         api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
 
         mock_client = MagicMock()
-        mock_client.execute_async = AsyncMock(
-            return_value={"data": {"hello": "world"}}
-        )
+        mock_client.execute_async = AsyncMock(return_value={"data": {"hello": "world"}})
 
         with patch.object(api, "_get_graphql_client", return_value=mock_client):
             result = await api._execute_graphql("query { hello }")
@@ -358,9 +728,7 @@ class TestExecuteGraphql:
         # Do NOT set a token — token manager reports invalid
 
         mock_client = MagicMock()
-        mock_client.execute_async = AsyncMock(
-            return_value={"data": {"hello": "world"}}
-        )
+        mock_client.execute_async = AsyncMock(return_value={"data": {"hello": "world"}})
 
         with (
             patch.object(api, "ensure_token", new=AsyncMock(return_value=True)),
@@ -407,7 +775,9 @@ class TestExecuteGraphql:
             patch.object(api, "_get_graphql_client", return_value=mock_client),
             patch.object(api, "login", new=AsyncMock(return_value=True)),
         ):
-            result = await api._execute_graphql("query { hello }", retry_on_token_error=True)
+            result = await api._execute_graphql(
+                "query { hello }", retry_on_token_error=True
+            )
 
         # The second call should return the good response
         assert result == {"data": {"result": "ok"}}
@@ -426,7 +796,9 @@ class TestExecuteGraphql:
             patch.object(api, "_get_graphql_client", return_value=mock_client),
             patch.object(api, "login", new=AsyncMock(return_value=False)),
         ):
-            result = await api._execute_graphql("query { hello }", retry_on_token_error=True)
+            result = await api._execute_graphql(
+                "query { hello }", retry_on_token_error=True
+            )
 
         assert result is None
 
@@ -471,20 +843,20 @@ class TestExecuteGraphql:
 class TestUpdateBoostCharge:
     async def test_boost_action_returns_device_id(self):
         api = _make_api()
-        response = {
-            "data": {"updateBoostCharge": {"id": DEVICE_ID}}
-        }
-        with patch.object(api, "_execute_graphql", new=AsyncMock(return_value=response)):
+        response = {"data": {"updateBoostCharge": {"id": DEVICE_ID}}}
+        with patch.object(
+            api, "_execute_graphql", new=AsyncMock(return_value=response)
+        ):
             result = await api.update_boost_charge(DEVICE_ID, "BOOST")
 
         assert result == DEVICE_ID
 
     async def test_cancel_action_returns_device_id(self):
         api = _make_api()
-        response = {
-            "data": {"updateBoostCharge": {"id": DEVICE_ID}}
-        }
-        with patch.object(api, "_execute_graphql", new=AsyncMock(return_value=response)):
+        response = {"data": {"updateBoostCharge": {"id": DEVICE_ID}}}
+        with patch.object(
+            api, "_execute_graphql", new=AsyncMock(return_value=response)
+        ):
             result = await api.update_boost_charge(DEVICE_ID, "CANCEL")
 
         assert result == DEVICE_ID
@@ -492,7 +864,9 @@ class TestUpdateBoostCharge:
     async def test_graphql_error_returns_none(self):
         api = _make_api()
         response = _error_response("KT-BOOST-001", "Device not found")
-        with patch.object(api, "_execute_graphql", new=AsyncMock(return_value=response)):
+        with patch.object(
+            api, "_execute_graphql", new=AsyncMock(return_value=response)
+        ):
             result = await api.update_boost_charge(DEVICE_ID, "BOOST")
 
         assert result is None
@@ -508,7 +882,9 @@ class TestUpdateBoostCharge:
         """If updateBoostCharge key is absent, return None."""
         api = _make_api()
         response = {"data": {}}
-        with patch.object(api, "_execute_graphql", new=AsyncMock(return_value=response)):
+        with patch.object(
+            api, "_execute_graphql", new=AsyncMock(return_value=response)
+        ):
             result = await api.update_boost_charge(DEVICE_ID, "BOOST")
 
         assert result is None
@@ -523,7 +899,11 @@ class TestUpdateBoostCharge:
             await api.update_boost_charge(DEVICE_ID, "BOOST")
 
         _, kwargs = execute_mock.call_args
-        variables = execute_mock.call_args[0][1] if execute_mock.call_args[0][1:] else kwargs.get("variables")
+        variables = (
+            execute_mock.call_args[0][1]
+            if execute_mock.call_args[0][1:]
+            else kwargs.get("variables")
+        )
         assert variables == {"input": {"deviceId": DEVICE_ID, "action": "BOOST"}}
 
 
@@ -575,6 +955,25 @@ class TestSetDevicePreferences:
             result = await api.set_device_preferences(DEVICE_ID, 80, "22:00")
 
         assert result is False
+
+    async def test_custom_time_window_is_enforced(self):
+        """A device window of 04:00-11:00 rejects 12:00 without calling the API."""
+        api = _make_api()
+        execute = AsyncMock(return_value={"data": {"setDevicePreferences": {}}})
+        with (
+            patch.object(api, "ensure_token", new=AsyncMock(return_value=True)),
+            patch.object(api, "_execute_graphql", new=execute),
+        ):
+            rejected = await api.set_device_preferences(
+                DEVICE_ID, 80, "12:00", time_window=("04:00", "11:00")
+            )
+            accepted = await api.set_device_preferences(
+                DEVICE_ID, 80, "11:00", time_window=("04:00", "11:00")
+            )
+
+        assert rejected is False
+        assert accepted is True
+        execute.assert_awaited_once()
 
     async def test_unparseable_time_returns_false(self):
         """A completely invalid time string should return False."""
@@ -654,7 +1053,10 @@ class TestFetchAllData:
                 "account": {
                     "id": "acc-001",
                     "ledgers": [
-                        {"balance": 1000, "ledgerType": "ELECTRICITY_LEDGER"}
+                        {
+                            "balanceDetails": {"amountAsMinorUnits": 1000},
+                            "ledgerType": "ELECTRICITY_LEDGER",
+                        }
                     ],
                     "properties": [],
                 },
@@ -676,7 +1078,13 @@ class TestFetchAllData:
             result = await api.fetch_all_data(ACCOUNT_NUMBER)
 
         assert isinstance(result, dict)
-        for key in ("account", "products", "devices", "plannedDispatches", "completedDispatches"):
+        for key in (
+            "account",
+            "products",
+            "devices",
+            "plannedDispatches",
+            "completedDispatches",
+        ):
             assert key in result, f"Missing key: {key}"
 
     async def test_devices_populated_from_response(self):
@@ -707,7 +1115,12 @@ class TestFetchAllData:
 
         flex_mock = AsyncMock(
             return_value=[
-                {"start": "2024-01-16T05:00:00Z", "end": "2024-01-16T07:00:00Z", "energyAddedKwh": 10.0, "type": "SMART"}
+                {
+                    "start": "2024-01-16T05:00:00Z",
+                    "end": "2024-01-16T07:00:00Z",
+                    "energyAddedKwh": 10.0,
+                    "type": "SMART",
+                }
             ]
         )
 
@@ -717,7 +1130,7 @@ class TestFetchAllData:
         ):
             result = await api.fetch_all_data(ACCOUNT_NUMBER)
 
-        flex_mock.assert_called_once_with(DEVICE_ID)
+        flex_mock.assert_called_once_with(DEVICE_ID, min_interval=15.0)
         assert len(result["plannedDispatches"]) == 1
 
     async def test_returns_none_on_network_error(self):

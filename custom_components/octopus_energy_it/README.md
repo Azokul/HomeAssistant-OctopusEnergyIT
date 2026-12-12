@@ -34,7 +34,7 @@ Per saperne di più sui miei progetti vai su https://samuele.bistoletti.me/.
 ## Prerequisiti
 
 - Account cliente Octopus Energy Italy con accesso al portale clienti.
-- Home Assistant 2025.4.0 o successivo.
+- Home Assistant 2025.11.0 o successivo.
 - Facoltativo: attivare il debug in `configuration.yaml` per indagare eventuali problemi API.
 
 ```yaml
@@ -111,13 +111,13 @@ Nota: `electricity_last_reading` è la lettura cumulativa del contatore (adatta 
 
 - `sensor.octopus_<account>_electricity_balance`, `sensor.octopus_<account>_gas_balance`, `sensor.octopus_<account>_heat_balance` e `sensor.octopus_<account>_<ledger>_balance` riportano i saldi monetari forniti dall'API.
 - `sensor.octopus_<account>_electricity_contract_start`, `_electricity_contract_end` e `_electricity_contract_days_until_expiry` espongono rispettivamente data di attivazione, data di termine e giorni residui del contratto luce (equivalenti disponibili per il gas).
-- `sensor.octopus_<account>_vehicle_battery_size` indica la capacità stimata dell'accumulatore e fornisce gli attributi `account_number`, `device_id`, `device_name`, `vehicle_model`, `device_provider`.
+- `sensor.octopus_<account>_vehicle_battery_size` indica la capacità stimata dell'accumulatore e fornisce gli attributi `account_number`, `device_id`, `device_name`, `vehicle_model`.
 
 **SmartFlex e dispatch**
 
 | Entità | Unità | Attributi extra |
 | --- | --- | --- |
-| `sensor.octopus_<account>_ev_charge_status` | testo | `account_number`, `device_id`, `device_name`, `device_model`, `device_provider`, `battery_capacity_kwh`, `status_current_state`, `status_connection_state`, `status_is_suspended`, `preferences_mode`, `preferences_unit`, `preferences_target_type`, `allow_grid_export`, `schedules`, `target_day_of_week`, `target_time`, `target_percentage`, `boost_active`, `boost_available`, `last_synced_at` |
+| `sensor.octopus_<account>_ev_charge_status` | testo | `account_number`, `device_id`, `device_name`, `device_model`, `battery_capacity_kwh`, `status_current_state`, `status_is_suspended`, `preferences_mode`, `preferences_unit`, `preferences_target_type`, `allow_grid_export`, `schedules`, `target_day_of_week`, `target_time`, `target_percentage`, `boost_active`, `boost_available`, `last_synced_at` |
 | `sensor.octopus_<account>_ev_next_dispatch_start` | timestamp | `end`, `energy_kwh`, `type` — orario di inizio della prossima finestra di carica pianificata |
 | `sensor.octopus_<account>_ev_next_dispatch_end` | timestamp | `start`, `energy_kwh`, `type` — orario di fine della prossima finestra di carica pianificata |
 | `sensor.octopus_<account>_ev_planned_dispatches` | numero | `dispatches` (lista completa), `current_start`, `current_end` — conteggio delle finestre future; espone anche la finestra attiva corrente |
@@ -141,9 +141,12 @@ Per ogni tariffa riportata sul sito Octopus viene creato un sensore dedicato `se
 
 I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il retry avviene automaticamente ogni 5 minuti utilizzando l'ultimo valore valido come cache; i sensori non passano mai in stato Unknown durante un'interruzione temporanea del sito.
 
+- `sensor.<account>_ultima_sessione_di_ricarica` – energia caricata nell'ultima sessione (kWh) di ogni auto o caricatore; attributi `start`, `end`, `session_type` (smart/boost), variazione dello stato di carica e, se fornito da Kraken, `cost`. Aggiornato ogni 15 minuti.
+
 ### Number
 
 - `number.octopus_<account>_<device_id>_charge_target` – imposta il target di ricarica SmartFlex (10–100%, passi da 1). L'aggiornamento viene propagato al coordinatore condiviso, che mantiene coerenti sensori e controlli.
+- `number.octopus_<account>_smart_charging_discount` – sconto Intelligent Octopus (%, predefinito 30) usato per stimare il risparmio delle ricariche smart (vedi "Statistiche per la Dashboard Energia"). L'API non lo fornisce: allinealo al regolamento in vigore o alla bolletta. Creato solo se l'account ha un'auto o un caricatore.
 
 ### Select
 
@@ -159,22 +162,69 @@ I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il 
 - `octopus_energy_it.set_device_preferences`
   - `device_id`: ID del dispositivo (obbligatorio)
   - `target_percentage`: valore 10–100 con passi da 1 (obbligatorio)
-  - `target_time`: orario di conclusione (`HH:MM`, 04:00–17:00) (obbligatorio)
+  - `target_time`: orario di conclusione (`HH:MM`) entro la finestra consentita dal dispositivo (di solito 04:00–11:00 o 04:00–17:00) (obbligatorio)
+- `octopus_energy_it.boost_charge` – avvia una ricarica immediata (boost)
+  - `device_id`: ID del dispositivo (obbligatorio)
+  - `target_percentage`: ferma il boost a questo livello di carica, 10–100 (facoltativo)
+  - `end_time`: ferma il boost a questo orario, arrotondato per eccesso alla mezz'ora (Octopus accetta solo :00 e :30) (facoltativo)
+
+- `octopus_energy_it.submit_gas_reading` – invia l'autolettura del contatore gas
+  - `reading`: valore del contatore in m³ interi, solo le cifre nere (obbligatorio)
+  - `reading_date`: data della lettura, oggi se omessa (facoltativo)
+  - `account_number`: serve solo con più account Octopus con fornitura gas (facoltativo)
+
+Le entità dei dispositivi smart (switch, number, select) vengono create solo se il dispositivo supporta la funzione corrispondente secondo Kraken (`capabilities`). Se il collegamento tra Octopus e l'auto o il caricatore scade, compare una segnalazione in **Impostazioni → Sistema → Riparazioni**: va ricollegato dall'app Octopus.
+
+### Diagnostica
+
+Da **Impostazioni → Dispositivi e servizi → Octopus Energy Italy → ⋮ → Scarica diagnostica** si ottiene un file con dati personali, credenziali, POD/PDR e numeri di account oscurati, le ultime letture grezze del contatore e il consumo dei punti API orari. Allegalo alle segnalazioni di problemi.
+
+## Frequenza di aggiornamento
+
+- Stato di auto e caricatore e ricariche pianificate: ogni **30 secondi**.
+- Account, saldi, tariffe e contratti: ogni **15 minuti**.
+- Letture del contatore luce e gas: ogni **30 minuti** (Octopus le pubblica una volta al giorno o al mese).
+- Sessioni di ricarica: ogni **15 minuti** (le ultime 10); al primo avvio viene letto tutto lo storico disponibile.
+
+Octopus limita le richieste per utente, e i limiti sono condivisi con l'app Octopus: per questo l'intervallo non è configurabile. Per un aggiornamento immediato usa l'azione `homeassistant.update_entity` su un'entità dell'integrazione. Il consumo dei limiti è visibile nella diagnostica.
+
+## Statistiche per la Dashboard Energia
+
+Le letture del contatore arrivano all'API con qualche giorno di ritardo, quindi i sensori cambiano valore nel giorno del polling e non in quello del consumo reale. Per avere i giorni corretti nella Dashboard Energia l'integrazione importa anche delle **statistiche esterne**, con il consumo attribuito al giorno a cui appartiene:
+
+| Statistica | Unità | Note |
+|---|---|---|
+| `octopus_energy_it:<account>_electricity_consumption` | kWh | Consumo elettrico giornaliero dalle letture del contatore |
+| `octopus_energy_it:<account>_electricity_cost` | EUR | Consumo × prezzo attuale; solo per tariffe monorarie (con le letture giornaliere non si può ripartire il consumo per fascia F1/F2/F3) |
+| `octopus_energy_it:<account>_gas_consumption` | m³ | Consumo gas tra due letture, attribuito al giorno della lettura precedente |
+| `octopus_energy_it:<account>_<dispositivo>_smart_charging` | kWh | Energia delle ricariche smart di un'auto o caricatore, distribuita sulle ore della sessione |
+| `octopus_energy_it:<account>_<dispositivo>_boost_charging` | kWh | Energia delle ricariche "Ricarica adesso" (boost), a prezzo pieno |
+| `octopus_energy_it:<account>_<dispositivo>_smart_charging_saving` | EUR | Risparmio **stimato**: kWh smart × prezzo attuale × sconto Intelligent Octopus; solo per tariffe monorarie |
+
+Per usarle: **Impostazioni → Dashboard → Energia**, aggiungi la statistica *Octopus … electricity consumption* come consumo dalla rete (e, se vuoi, *… electricity cost* come costo), e *Octopus … gas consumption* per il gas. L'import è incrementale: al primo avvio vengono recuperati gli ultimi giorni disponibili, poi solo i periodi nuovi.
+
+Le statistiche di ricarica riportano gli stessi dati della schermata *Analisi di ricarica* dell'app Octopus, a partire dal giorno in cui il dispositivo è stato collegato. Si possono mostrare con la card *Grafico statistiche*. Il risparmio è una stima: Octopus applica lo sconto in bolletta solo alla componente materia prima delle ricariche programmate dall'app e conteggia il minimo tra i kWh misurati dal dispositivo e quelli del contatore. L'API non fornisce né il costo delle sessioni né il risparmio. Cambiare lo sconto modifica solo il risparmio calcolato da quel momento in poi.
 
 ## Sviluppo locale
 
 ### Ambiente di sviluppo
 
-```bash
-# Installa le dipendenze di sviluppo (ruff, pytest, ecc.)
-bash scripts/setup
+Il modo più semplice è il dev container di VS Code: **Reopen in Container** avvia Home Assistant Core e il server MCP [ha-mcp](https://github.com/homeassistant-ai/ha-mcp) accanto al container di sviluppo, installa le dipendenze ed esegue `scripts/dev-bootstrap`.
 
-# Avvia un'istanza Home Assistant locale su http://localhost:8123
-docker-compose up
+Senza VS Code:
+
+```bash
+# Avvia Home Assistant (http://localhost:8123) e ha-mcp (http://localhost:8086)
+docker compose up -d
+
+# Solo al primo avvio: crea l'utente di sviluppo e il token per ha-mcp
+uv run --with aiohttp scripts/dev-bootstrap
 
 # Segui i log del container
-docker-compose logs -f homeassistant
+docker compose logs -f homeassistant
 ```
+
+L'integrazione è montata in sola lettura: dopo una modifica al codice riavvia Home Assistant (`docker compose restart homeassistant`). Credenziali di sviluppo, token e URL di ha-mcp sono in `config/.dev/` (escluso da git).
 
 ### Test automatici
 

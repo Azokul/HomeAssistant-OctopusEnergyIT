@@ -1,14 +1,9 @@
-"""
-This module provides integration with Octopus Energy Italy for Home Assistant.
+"""Sensor platform of the Octopus Energy Italy integration."""
 
-It defines the coordinator and sensor entities to fetch and display
-electricity price information.
-"""
-
-import logging
-import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+import logging
+import re
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -17,19 +12,22 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util.dt import as_utc, utcnow
-from homeassistant.util.dt import parse_datetime as _parse_dt
-
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.util.dt import as_utc, parse_datetime as _parse_dt, utcnow
 
-from .const import DOMAIN
-from .pricing import PriceOptions, all_in_price, energy_component, product_rates, to_float
-from .entity import (
-    OctopusCoordinatorEntity,
-    OctopusPublicProductsEntity,
+from .const import SIGNAL_MONTH_SUMMARY
+from .data_processor import device_battery_size_kwh, device_model
+from .entity import OctopusCoordinatorEntity, OctopusPublicProductsEntity, boost_flags
+from .pricing import (
+    PriceOptions,
+    all_in_price,
+    energy_component,
+    product_rates,
+    to_float,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -186,7 +184,7 @@ def _effective_dispatch_window(
     return account_data.get("next_start"), account_data.get("next_end")
 
 
-def _build_sensors_for_account(
+def _build_sensors_for_account(  # noqa: C901 - flat list of optional sensors
     account_number,
     coordinator,
     account_data,
@@ -195,7 +193,7 @@ def _build_sensors_for_account(
     public_device_id: str | None = None,
     public_products_coordinator=None,
     price_options: PriceOptions | None = None,
-    entry_id: str | None = None,
+    entry: ConfigEntry | None = None,
 ):
     """Create sensor instances for the provided account data."""
     sensors = []
@@ -215,20 +213,32 @@ def _build_sensors_for_account(
                         account_number, coordinator, price_options
                     )
                 )
-            if entry_id and price_options is not None and price_options.import_statistics:
-                sensors.append(OctopusMonthCostSensor(account_number, coordinator, entry_id))
-                sensors.append(OctopusMonthForecastSensor(account_number, coordinator, entry_id))
+            if (
+                entry is not None
+                and price_options is not None
+                and price_options.import_statistics
+            ):
+                sensors.append(
+                    OctopusMonthCostSensor(account_number, coordinator, entry)
+                )
+                sensors.append(
+                    OctopusMonthForecastSensor(account_number, coordinator, entry)
+                )
             current_product = account_data.get(
                 "current_electricity_product"
             ) or _select_current_product(products)
             pricing = (current_product or {}).get("pricing") or {}
             # Single-rate products report the same value for F2 and F3: those
             # sensors would only repeat the base price
-            if pricing.get("f2") is not None and pricing.get("f2") != pricing.get("base"):
+            if pricing.get("f2") is not None and pricing.get("f2") != pricing.get(
+                "base"
+            ):
                 sensors.append(
                     OctopusElectricityPriceF2Sensor(account_number, coordinator)
                 )
-            if pricing.get("f3") is not None and pricing.get("f3") != pricing.get("base"):
+            if pricing.get("f3") is not None and pricing.get("f3") != pricing.get(
+                "base"
+            ):
                 sensors.append(
                     OctopusElectricityPriceF3Sensor(account_number, coordinator)
                 )
@@ -320,6 +330,11 @@ def _build_sensors_for_account(
             len(devices),
         )
         sensors.append(OctopusEVChargeStatusSensor(account_number, coordinator))
+        sensors.extend(
+            OctopusLastChargingSessionSensor(account_number, coordinator, device["id"])
+            for device in devices
+            if device.get("id") and "lastChargingSession" in device
+        )
         sensors.append(OctopusEvNextDispatchStartSensor(account_number, coordinator))
         sensors.append(OctopusEvNextDispatchEndSensor(account_number, coordinator))
         sensors.append(OctopusEvPlannedDispatchesSensor(account_number, coordinator))
@@ -328,10 +343,10 @@ def _build_sensors_for_account(
         sensors.append(OctopusHeatBalanceSensor(account_number, coordinator))
 
     other_ledgers = account_data.get("other_ledgers") or {}
-    for ledger_type in other_ledgers:
-        sensors.append(
-            OctopusLedgerBalanceSensor(account_number, coordinator, ledger_type)
-        )
+    sensors.extend(
+        OctopusLedgerBalanceSensor(account_number, coordinator, ledger_type)
+        for ledger_type in other_ledgers
+    )
 
     if account_data.get("vehicle_battery_size_in_kwh") is not None:
         sensors.append(OctopusVehicleBatterySizeSensor(account_number, coordinator))
@@ -378,12 +393,11 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Set up Octopus Energy Italy price sensors from a config entry."""
-    # Using existing coordinator from hass.data[DOMAIN] to avoid duplicate API calls
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator = data["coordinator"]
-    account_number = data["account_number"]
-    public_device_id = data.get("public_device_id")
-    public_products_coordinator = data.get("public_products_coordinator")
+    runtime = entry.runtime_data
+    coordinator = runtime.coordinator
+    account_number = runtime.account_number
+    public_device_id = runtime.public_device_id
+    public_products_coordinator = runtime.public_products_coordinator
     if public_products_coordinator and public_products_coordinator.data is None:
         await public_products_coordinator.async_request_refresh()
     # Wait for coordinator refresh if needed
@@ -410,7 +424,7 @@ async def async_setup_entry(
     _LOGGER.debug("Creating sensors for accounts: %s", account_numbers)
 
     # Create sensors for each account
-    owns_public_products = data.get("owns_public_products", False)
+    owns_public_products = runtime.owns_public_products
     for acc_num in account_numbers:
         account_data = _get_account_data(coordinator, acc_num)
 
@@ -425,7 +439,7 @@ async def async_setup_entry(
                     public_device_id=public_device_id,
                     public_products_coordinator=public_products_coordinator,
                     price_options=PriceOptions.from_entry(entry),
-                    entry_id=entry.entry_id,
+                    entry=entry,
                 )
             )
             continue
@@ -489,7 +503,7 @@ class OctopusElectricityPriceSensor(OctopusCoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.native_value is not None
+        return super().available and self.native_value is not None
 
 
 class OctopusElectricityPriceF2Sensor(OctopusElectricityPriceSensor):
@@ -559,11 +573,16 @@ class OctopusElectricityCurrentPriceSensor(OctopusCoordinatorEntity, SensorEntit
         rates = product_rates(account_data.get("current_electricity_product"))
         if not rates:
             return {}
-        band_state = self.hass.states.get(self._options.band_entity) if self.hass else None
+        band_state = (
+            self.hass.states.get(self._options.band_entity) if self.hass else None
+        )
         band = band_state.state if band_state else None
         if band not in ("F1", "F2", "F3"):
             # No band sensor: only a single-rate fixed product can be priced
-            if rates.get("variable") or len({rates["F1"], rates["F2"], rates["F3"]}) > 1:
+            if (
+                rates.get("variable")
+                or len({rates["F1"], rates["F2"], rates["F3"]}) > 1
+            ):
                 return {}
             band = "F1"
         pun = None
@@ -615,9 +634,10 @@ class OctopusMonthCostSensor(OctopusCoordinatorEntity, SensorEntity):
     _attr_suggested_display_precision = 2
     _key = "spent"
 
-    def __init__(self, account_number, coordinator, entry_id: str) -> None:
+    def __init__(self, account_number, coordinator, entry: ConfigEntry) -> None:
+        """Initialise the sensor; the summary lives in the entry runtime data."""
         super().__init__(account_number, coordinator)
-        self._entry_id = entry_id
+        self._entry = entry
         self._attr_unique_id = f"octopus_{account_number}_{self._attr_translation_key}"
 
     async def async_added_to_hass(self) -> None:
@@ -625,14 +645,15 @@ class OctopusMonthCostSensor(OctopusCoordinatorEntity, SensorEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                f"{DOMAIN}_month_summary_{self._entry_id}",
+                SIGNAL_MONTH_SUMMARY.format(self._entry.entry_id),
                 self.async_write_ha_state,
             )
         )
 
     def _summary(self) -> dict:
-        data = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}) if self.hass else {}
-        return (data.get("month_summary") or {}).get(self._account_number) or {}
+        runtime = getattr(self._entry, "runtime_data", None)
+        summaries = getattr(runtime, "month_summary", None) or {}
+        return summaries.get(self._account_number) or {}
 
     @property
     def native_value(self) -> float | None:
@@ -640,7 +661,9 @@ class OctopusMonthCostSensor(OctopusCoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        return {k: v for k, v in self._summary().items() if k not in ("spent", "forecast")}
+        return {
+            k: v for k, v in self._summary().items() if k not in ("spent", "forecast")
+        }
 
     @property
     def available(self) -> bool:
@@ -1238,8 +1261,9 @@ class OctopusElectricityContractExpiryDaysSensor(
     """Sensor for days until electricity contract expiry."""
 
     _attr_translation_key = "electricity_contract_days_until_expiry"
-    _attr_native_unit_of_measurement = "days"
-    _attr_state_class = SensorStateClass.TOTAL
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.DAYS
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:calendar-clock"
 
     def __init__(self, account_number, coordinator) -> None:
@@ -1326,7 +1350,7 @@ class OctopusElectricityProductInfoSensor(OctopusCoordinatorEntity, SensorEntity
 
     @property
     def available(self) -> bool:
-        return self._current_product() is not None
+        return super().available and self._current_product() is not None
 
 
 class OctopusLedgerBalanceSensor(OctopusCoordinatorEntity, SensorEntity):
@@ -1576,8 +1600,9 @@ class OctopusGasContractExpiryDaysSensor(OctopusCoordinatorEntity, SensorEntity)
     """Sensor for days until Octopus Energy Italy gas contract expiry."""
 
     _attr_translation_key = "gas_contract_days_until_expiry"
-    _attr_native_unit_of_measurement = "days"
-    _attr_state_class = SensorStateClass.TOTAL
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.DAYS
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:calendar-clock"
 
     def __init__(self, account_number, coordinator) -> None:
@@ -1662,7 +1687,7 @@ class OctopusGasProductInfoSensor(OctopusCoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._current_product() is not None
+        return super().available and self._current_product() is not None
 
 
 class OctopusGasStandingChargeSensor(OctopusCoordinatorEntity, SensorEntity):
@@ -1749,12 +1774,10 @@ class OctopusEVChargeStatusSensor(OctopusCoordinatorEntity, SensorEntity):
             "device_id": None,
             "device_name": None,
             "device_model": None,
-            "device_provider": None,
             "battery_capacity_kwh": None,
             "status_current_state": "Unknown",
             "status_normalized": "unknown",
             "status_raw": None,
-            "status_connection_state": None,
             "status_is_suspended": False,
             "preferences_mode": None,
             "preferences_unit": None,
@@ -1786,31 +1809,18 @@ class OctopusEVChargeStatusSensor(OctopusCoordinatorEntity, SensorEntity):
 
         status = device.get("status", {})
         current_state = status.get("currentState", "")
-        current = status.get("current", "")
         is_suspended = status.get("isSuspended", False)
-        is_live = current == "LIVE"
-        has_smart_control = "SMART_CONTROL_CAPABLE" in current_state
-        has_boost_state = "BOOST" in current_state.upper()
-        has_boost_charging = "BOOST_CHARGING" in current_state.upper()
-
-        boost_charge_active = "BOOST" in current_state.upper()
-        boost_charge_available = (
-            is_live
-            and (has_smart_control or has_boost_state or has_boost_charging)
-            and not is_suspended
-        )
+        boost_charge_active, boost_charge_available = boost_flags(device)
 
         self._attributes = {
             "account_number": self._account_number,
             "device_id": device.get("id"),
             "device_name": device.get("name"),
-            "device_model": device.get("vehicleVariant", {}).get("model"),
-            "device_provider": device.get("provider"),
-            "battery_capacity_kwh": device.get("vehicleVariant", {}).get("batterySize"),
+            "device_model": device_model(device),
+            "battery_capacity_kwh": device_battery_size_kwh(device),
             "status_current_state": current_state,
             "status_normalized": _normalize_ev_status(current_state),
             "status_raw": current_state or None,
-            "status_connection_state": current,
             "status_is_suspended": is_suspended,
             "preferences_mode": preferences.get("mode"),
             "preferences_unit": preferences.get("unit"),
@@ -1857,7 +1867,7 @@ class OctopusVehicleBatterySizeSensor(OctopusCoordinatorEntity, SensorEntity):
     """Sensor reporting detected vehicle battery capacity."""
 
     _attr_translation_key = "vehicle_battery_size"
-    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_device_class = SensorDeviceClass.ENERGY_STORAGE
     _attr_native_unit_of_measurement = "kWh"
     _attr_state_class = None
     _attr_icon = "mdi:car-battery"
@@ -1883,14 +1893,12 @@ class OctopusVehicleBatterySizeSensor(OctopusCoordinatorEntity, SensorEntity):
 
         devices = account_data.get("devices") or []
         for device in devices:
-            variant = device.get("vehicleVariant") or {}
-            if variant.get("batterySize") is not None:
+            if device_battery_size_kwh(device) is not None:
                 attributes.update(
                     {
                         "device_id": device.get("id"),
                         "device_name": device.get("name"),
-                        "vehicle_model": variant.get("model"),
-                        "device_provider": device.get("provider"),
+                        "vehicle_model": device_model(device),
                     }
                 )
                 break
@@ -1981,7 +1989,7 @@ class OctopusEvNextDispatchEndSensor(OctopusCoordinatorEntity, SensorEntity):
         account_data = _get_account_data(self.coordinator, self._account_number)
         if not account_data:
             return {}
-        eff_start, eff_end = _effective_dispatch_window(account_data)
+        eff_start, _eff_end = _effective_dispatch_window(account_data)
         dispatch = _find_next_dispatch(
             account_data.get("planned_dispatches") or [], eff_start
         )
@@ -2091,6 +2099,7 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
         self._attr_icon = icon
         self._attr_native_unit_of_measurement = unit
         slug = _slugify_product_name(product_name, product_code.lower())
+        self._slug = slug
         self._attr_unique_id = f"octopus_{device_identifier}_{slug}"
 
     def _parse_decimal(self, value: Any) -> Decimal | None:
@@ -2106,9 +2115,21 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
     def _raw_product(self) -> dict[str, Any] | None:
         if not self.coordinator:
             return None
-        available = (self.coordinator.data or {}).get(self._source) or []
+        available = [
+            product
+            for product in (self.coordinator.data or {}).get(self._source) or []
+            if isinstance(product, dict)
+        ]
         for product in available:
-            if isinstance(product, dict) and product.get("code") == self._product_code:
+            if product.get("code") == self._product_code:
+                return product
+        # The code carries a version (e.g. ``...OCTOFIXv188``) that changes
+        # whenever Octopus republishes the product with a new price: fall back
+        # to the product name, which the unique_id is built from.
+        for product in available:
+            name = product.get("fullName") or product.get("displayName")
+            code = str(product.get("code") or "")
+            if _slugify_product_name(name, code.lower()) == self._slug:
                 return product
         return None
 
@@ -2160,4 +2181,46 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._formatted_product() is not None
+        return super().available and self._formatted_product() is not None
+
+
+class OctopusLastChargingSessionSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Energy added by the latest charging session of an EV or charger."""
+
+    _attr_translation_key = "last_charging_session"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_native_unit_of_measurement = "kWh"
+    _attr_icon = "mdi:ev-station"
+
+    def __init__(self, account_number, coordinator, device_id: str) -> None:
+        super().__init__(account_number, coordinator)
+        self._device_id = device_id
+        self._attr_unique_id = (
+            f"octopus_{account_number}_{device_id}_last_charging_session"
+        )
+
+    def _session(self) -> dict[str, Any] | None:
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        for device in account_data.get("devices") or []:
+            if device.get("id") == self._device_id:
+                return device.get("lastChargingSession")
+        return None
+
+    @property
+    def native_value(self) -> float | None:
+        session = self._session()
+        return session.get("energy_kwh") if session else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        session = self._session() or {}
+        return {
+            "device_id": self._device_id,
+            "start": session.get("start"),
+            "end": session.get("end"),
+            "cost": session.get("cost"),
+            "currency": session.get("currency"),
+            "session_type": session.get("type"),
+            "state_of_charge_change": session.get("soc_change"),
+            "state_of_charge_final": session.get("soc_final"),
+        }
